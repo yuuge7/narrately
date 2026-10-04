@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/user_stats.dart';
+import '../services/listening_summary.dart';
 import 'database_provider.dart';
 
 class StatsState {
@@ -7,23 +8,39 @@ class StatsState {
   final bool isLoading;
   final Map<String, bool> history; // Date string -> goalReached
 
+  /// Seconds listened on each recent day, keyed like [history].
+  final Map<String, int> secondsByDay;
+
+  /// Every second ever listened, across the whole history.
+  final int totalSeconds;
+
   const StatsState({
     this.stats,
     this.isLoading = true,
     this.history = const {},
+    this.secondsByDay = const {},
+    this.totalSeconds = 0,
   });
 
   StatsState copyWith({
     UserStats? stats,
     bool? isLoading,
     Map<String, bool>? history,
+    Map<String, int>? secondsByDay,
+    int? totalSeconds,
   }) {
     return StatsState(
       stats: stats ?? this.stats,
       isLoading: isLoading ?? this.isLoading,
       history: history ?? this.history,
+      secondsByDay: secondsByDay ?? this.secondsByDay,
+      totalSeconds: totalSeconds ?? this.totalSeconds,
     );
   }
+
+  /// Totals by week and month, and the pace of the last seven days.
+  ListeningSummary get summary =>
+      summarizeListening(secondsByDay, history, DateTime.now());
 }
 
 class StatsNotifier extends Notifier<StatsState> {
@@ -33,8 +50,10 @@ class StatsNotifier extends Notifier<StatsState> {
     return const StatsState();
   }
 
-  static String _dayKey(DateTime date) =>
-      DateTime(date.year, date.month, date.day).toIso8601String().split('T')[0];
+  /// Enough days to cover this month and the whole of the one before it.
+  static const int _historyDays = 62;
+
+  static String _dayKey(DateTime date) => dayKey(date);
 
   Future<void> _init() async {
     final db = ref.read(databaseServiceProvider);
@@ -45,11 +64,15 @@ class StatsNotifier extends Notifier<StatsState> {
     final todayStr = _dayKey(now);
     final yesterdayStr = _dayKey(now.subtract(const Duration(days: 1)));
 
-    final historyData = await db.getListeningHistory(30);
+    final historyData = await db.getListeningHistory(_historyDays);
     final Map<String, bool> historyMap = {};
+    final Map<String, int> secondsMap = {};
     for (final row in historyData) {
-      historyMap[row['date'] as String] = (row['goal_reached'] as int) == 1;
+      final date = row['date'] as String;
+      historyMap[date] = (row['goal_reached'] as int) == 1;
+      secondsMap[date] = (row['seconds'] as int?) ?? 0;
     }
+    final totalSeconds = await db.getTotalListenedSeconds();
 
     final reachedToday = historyMap[todayStr] ?? false;
     final reachedYesterday = historyMap[yesterdayStr] ?? false;
@@ -79,7 +102,13 @@ class StatsNotifier extends Notifier<StatsState> {
 
     historyMap[todayStr] = stats.goalReachedToday;
 
-    state = state.copyWith(stats: stats, isLoading: false, history: historyMap);
+    state = state.copyWith(
+      stats: stats,
+      isLoading: false,
+      history: historyMap,
+      secondsByDay: secondsMap,
+      totalSeconds: totalSeconds,
+    );
   }
 
   Future<void> addListenTime(int seconds) async {
@@ -125,7 +154,15 @@ class StatsNotifier extends Notifier<StatsState> {
     final newHistory = Map<String, bool>.from(state.history);
     newHistory[todayStr] = goalReachedToday;
     
-    state = state.copyWith(stats: updatedStats, history: newHistory);
+    final newSecondsByDay = Map<String, int>.from(state.secondsByDay);
+    newSecondsByDay[todayStr] = newSeconds;
+
+    state = state.copyWith(
+      stats: updatedStats,
+      history: newHistory,
+      secondsByDay: newSecondsByDay,
+      totalSeconds: state.totalSeconds + seconds,
+    );
   }
   
   Future<void> setDailyGoal(int seconds) async {

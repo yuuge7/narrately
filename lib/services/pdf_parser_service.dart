@@ -64,7 +64,25 @@ class PdfParserService {
             }
           }
         }
-      } 
+
+        // The same publisher boilerplate an EPUB carries: cover, copyright
+        // page, table of contents. Kept only if dropping it empties the book.
+        final content = chapters.where((c) {
+          return !EpubParserService.isFrontMatter(
+            c.title,
+            c.textContent,
+            c.wordCount,
+          );
+        }).toList();
+        if (content.isNotEmpty && content.length != chapters.length) {
+          chapters
+            ..clear()
+            ..addAll([
+              for (var i = 0; i < content.length; i++)
+                content[i].copyWith(index: i),
+            ]);
+        }
+      }
       
       // Fallback: chunk by every 10 pages if no bookmarks or if bookmarks extraction failed to yield text
       if (chapters.isEmpty) {

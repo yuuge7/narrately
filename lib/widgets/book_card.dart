@@ -7,11 +7,13 @@ class BookCard extends StatelessWidget {
   final Book book;
   final BookProgress progress;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   const BookCard({
     super.key,
     required this.book,
     required this.onTap,
+    this.onLongPress,
     this.progress = BookProgress.none,
   });
 
@@ -21,6 +23,7 @@ class BookCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [

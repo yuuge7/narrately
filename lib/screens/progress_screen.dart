@@ -5,9 +5,14 @@ import '../models/book.dart';
 import '../models/chapter.dart';
 import '../models/user_stats.dart';
 import '../providers/epub_providers.dart';
+import '../providers/library_progress_provider.dart';
+import '../providers/listening_totals_provider.dart';
 import '../providers/player_provider.dart';
 import '../providers/recent_playback_provider.dart';
 import '../providers/stats_provider.dart';
+import '../services/achievements.dart';
+import '../services/listening_estimate.dart';
+import '../services/listening_summary.dart';
 import 'player_screen.dart';
 
 class ProgressScreen extends ConsumerWidget {
@@ -37,7 +42,20 @@ class ProgressScreen extends ConsumerWidget {
               child: _StreakRow(stats: statsState.stats!),
             ),
             SliverToBoxAdapter(
+              child: _SummaryCard(
+                summary: statsState.summary,
+                goalSeconds: statsState.stats!.dailyGoalSeconds,
+                totalSeconds: statsState.totalSeconds,
+              ),
+            ),
+            SliverToBoxAdapter(
               child: _HistoryCard(history: statsState.history),
+            ),
+            SliverToBoxAdapter(
+              child: _AchievementsCard(
+                longestStreak: statsState.stats!.longestStreak,
+                totalSeconds: statsState.totalSeconds,
+              ),
             ),
             const SliverToBoxAdapter(child: SizedBox(height: 24)),
           ],
@@ -107,6 +125,8 @@ class _ContinueListeningCard extends ConsumerWidget {
         final bookId = row['book_id'] as String?;
         final chapterId = row['last_chapter_id'] as String?;
         final chunkIndex = (row['last_position_words'] as int?) ?? 0;
+        final charOffset = row['last_position_chars'] as int?;
+        final savedAtMs = row['updated_at'] as int?;
         if (bookId == null || chapterId == null) return const SizedBox.shrink();
 
         Book? book;
@@ -148,8 +168,10 @@ class _ContinueListeningCard extends ConsumerWidget {
               ref.read(playerProvider.notifier).playChapter(
                     chapter!,
                     startingChunkIndex: chunkIndex,
+                    startingCharOffset: charOffset,
                     forceRestart: true,
                     autoPlay: false,
+                    savedAtMs: savedAtMs,
                   );
               Navigator.of(context).push(
                 MaterialPageRoute(
@@ -311,6 +333,263 @@ class _StreakTile extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// The last seven days as bars, with this week and this month added up.
+class _SummaryCard extends StatelessWidget {
+  final ListeningSummary summary;
+  final int goalSeconds;
+  final int totalSeconds;
+
+  const _SummaryCard({
+    required this.summary,
+    required this.goalSeconds,
+    required this.totalSeconds,
+  });
+
+  static const List<String> _weekdays = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+
+  String _time(int seconds) => formatDuration(Duration(seconds: seconds));
+
+  /// "5 of 7 days" is clearer than a bare count once the week is under way.
+  String _weekLine() {
+    final week = summary.thisWeek;
+    final days = week.activeDays == 1 ? '1 day' : '${week.activeDays} days';
+    final change = summary.weekOverWeek;
+    if (change == null) return 'Listened on $days';
+
+    final percent = (change.abs() * 100).round();
+    if (percent == 0) return 'Listened on $days · level with last week';
+    return 'Listened on $days · $percent% '
+        '${change > 0 ? 'more' : 'less'} than last week';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+
+    // The tallest bar fills the chart, and the goal sets a floor so a week of
+    // short sessions does not look like a week of full ones.
+    var tallest = goalSeconds;
+    for (final day in summary.lastSevenDays) {
+      if (day.seconds > tallest) tallest = day.seconds;
+    }
+
+    return _SectionCard(
+      label: 'THIS WEEK',
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              _time(summary.thisWeek.seconds),
+              style: Theme.of(context)
+                  .textTheme
+                  .headlineSmall
+                  ?.copyWith(fontWeight: FontWeight.bold),
+            ),
+            Text(_weekLine(), style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 16),
+            SizedBox(
+              height: 96,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  for (final day in summary.lastSevenDays)
+                    Expanded(
+                      child: Tooltip(
+                        message: '${dayKey(day.date)} · ${_time(day.seconds)}',
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Flexible(
+                              child: FractionallySizedBox(
+                                heightFactor: tallest <= 0
+                                    ? 0.02
+                                    : (day.seconds / tallest).clamp(0.02, 1.0),
+                                child: Container(
+                                  margin: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: day.goalReached
+                                        ? Colors.green
+                                        : day.seconds > 0
+                                            ? colors.primary
+                                            : colors.surfaceContainerHighest,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              _weekdays[day.date.weekday - 1],
+                              style: Theme.of(context).textTheme.labelSmall,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const Divider(height: 32),
+            Row(
+              children: [
+                Expanded(
+                  child: _Figure(
+                    label: 'This month',
+                    value: _time(summary.thisMonth.seconds),
+                  ),
+                ),
+                Expanded(
+                  child: _Figure(
+                    label: 'Last month',
+                    value: _time(summary.lastMonth.seconds),
+                  ),
+                ),
+                Expanded(
+                  child: _Figure(label: 'All time', value: _time(totalSeconds)),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Figure extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _Figure({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 2),
+        Text(
+          value,
+          style: Theme.of(context)
+              .textTheme
+              .titleSmall
+              ?.copyWith(fontWeight: FontWeight.bold),
+        ),
+      ],
+    );
+  }
+}
+
+/// Milestones, unlocked ones first.
+class _AchievementsCard extends ConsumerWidget {
+  final int longestStreak;
+  final int totalSeconds;
+
+  const _AchievementsCard({
+    required this.longestStreak,
+    required this.totalSeconds,
+  });
+
+  static IconData _icon(AchievementKind kind) {
+    switch (kind) {
+      case AchievementKind.streak:
+        return Icons.local_fire_department;
+      case AchievementKind.hours:
+        return Icons.headphones_rounded;
+      case AchievementKind.books:
+        return Icons.auto_stories_rounded;
+      case AchievementKind.library:
+        return Icons.collections_bookmark_rounded;
+      case AchievementKind.languages:
+        return Icons.translate_rounded;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final progress = ref.watch(libraryProgressProvider).value ?? const {};
+    final finished = progress.values.where((p) => p.finished).length;
+
+    final achievements = achievementsFor(AchievementInput(
+      longestStreak: longestStreak,
+      totalSeconds: totalSeconds,
+      booksFinished: finished,
+      booksInLibrary: ref.watch(libraryProvider).books.length,
+      secondsByLanguage:
+          ref.watch(languageListenTotalsProvider).value ?? const {},
+    ));
+
+    final unlocked = achievements.where((a) => a.unlocked).toList();
+    final locked = achievements.where((a) => !a.unlocked).toList()
+      ..sort((a, b) => b.progress.compareTo(a.progress));
+
+    return _SectionCard(
+      label: 'ACHIEVEMENTS · ${unlocked.length} OF ${achievements.length}',
+      child: Column(
+        children: [
+          for (final achievement in [...unlocked, ...locked])
+            _AchievementTile(
+              achievement: achievement,
+              icon: _icon(achievement.kind),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AchievementTile extends StatelessWidget {
+  final Achievement achievement;
+  final IconData icon;
+
+  const _AchievementTile({required this.achievement, required this.icon});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final unlocked = achievement.unlocked;
+
+    return ListTile(
+      leading: CircleAvatar(
+        backgroundColor:
+            unlocked ? colors.primaryContainer : colors.surfaceContainerHighest,
+        child: Icon(
+          icon,
+          color: unlocked ? colors.primary : colors.outline,
+        ),
+      ),
+      title: Text(
+        achievement.title,
+        style: TextStyle(
+          fontWeight: unlocked ? FontWeight.bold : FontWeight.normal,
+        ),
+      ),
+      subtitle: unlocked
+          ? Text(achievement.description)
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(achievement.description),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: LinearProgressIndicator(
+                    value: achievement.progress,
+                    minHeight: 4,
+                  ),
+                ),
+              ],
+            ),
+      trailing: unlocked ? Icon(Icons.check_circle, color: colors.primary) : null,
     );
   }
 }

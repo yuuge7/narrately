@@ -6,6 +6,8 @@ import 'package:narrately/main.dart';
 import 'package:narrately/providers/database_provider.dart';
 import 'package:narrately/services/database_service.dart';
 import 'package:narrately/models/book.dart';
+import 'package:narrately/models/pronunciation.dart';
+import 'package:narrately/models/shelf.dart';
 import 'package:narrately/models/user_stats.dart';
 import 'dart:typed_data';
 
@@ -76,6 +78,59 @@ class MockDatabaseService implements DatabaseService {
   
   @override
   Future<void> deleteBookmark(String id) async {}
+
+  @override
+  Future<void> setBookLanguage(String bookId, String? language) async {}
+
+  @override
+  Future<void> updateBookDetails(Book book) async {}
+
+  @override
+  Future<Map<String, String>> getSettings() async => {};
+
+  @override
+  Future<void> setSetting(String key, String value) async {}
+
+  @override
+  Future<List<Pronunciation>> getPronunciations() async => [];
+
+  @override
+  Future<void> savePronunciation(Pronunciation entry) async {}
+
+  @override
+  Future<void> deletePronunciation(String id) async {}
+
+  @override
+  Future<List<Shelf>> getShelves() async => [];
+
+  @override
+  Future<void> saveShelf(Shelf shelf) async {}
+
+  @override
+  Future<void> deleteShelf(String shelfId) async {}
+
+  @override
+  Future<Map<String, Set<String>>> getShelfBooks() async => {};
+
+  @override
+  Future<void> setBookShelves(String bookId, Set<String> shelfIds) async {}
+
+  @override
+  Future<void> addBookListenTime(
+    String bookId,
+    String dateStr,
+    int seconds,
+    String? language,
+  ) async {}
+
+  @override
+  Future<Map<String, int>> getBookListenTotals() async => {};
+
+  @override
+  Future<Map<String, int>> getLanguageListenTotals() async => {};
+
+  @override
+  Future<int> getTotalListenedSeconds() async => 0;
 
   @override
   Future<Uint8List> exportBytes() async => Uint8List(0);

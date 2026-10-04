@@ -126,10 +126,19 @@ class EpubParserService {
     'colophon', 'imprint', 'front matter', 'frontmatter', 'also by this author',
     'about the publisher', 'praise for this book', 'table of contents',
     'contents',
+    // Romanian. Each is listed with and without diacritics, because the
+    // table of contents is typed by hand and often has none.
+    'copertă', 'coperta', 'pagina de titlu', 'pagină de titlu',
+    'pagina de gardă', 'pagina de garda', 'drepturi de autor', 'cuprins',
+    'tabla de materii', 'tablă de materii', 'casetă tehnică',
+    'caseta tehnica', 'caseta tehnică', 'colofon', 'despre editură',
+    'despre editura', 'de același autor', 'de acelasi autor',
   };
 
   static final RegExp _copyrightMarker = RegExp(
-    r'all rights reserved|may not be reproduced|©|\bisbn\b',
+    r'all rights reserved|may not be reproduced|©|\bisbn\b|'
+    r'toate drepturile (?:sunt )?rezervate|descrierea cip|'
+    r'drepturile asupra acestei',
     caseSensitive: false,
   );
 

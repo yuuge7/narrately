@@ -62,6 +62,28 @@ class Book {
     );
   }
 
+  /// The details the user can edit. Separate from [copyWith] because that
+  /// cannot set a field back to null, and clearing the language or the cover
+  /// is exactly what an edit may need to do.
+  Book withDetails({
+    required String title,
+    required String author,
+    required String? language,
+    required String? coverImagePath,
+  }) {
+    return Book(
+      id: id,
+      title: title,
+      author: author,
+      filePath: filePath,
+      coverImagePath: coverImagePath,
+      contentHash: contentHash,
+      language: language,
+      playbackSpeed: playbackSpeed,
+      chapters: chapters,
+    );
+  }
+
   Book copyWith({
     String? id,
     String? title,

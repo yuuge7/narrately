@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import '../providers/backup_provider.dart';
+import '../providers/pronunciation_provider.dart';
 import '../providers/theme_provider.dart';
 import '../providers/stats_provider.dart';
+import '../widgets/listening_settings.dart';
+import 'pronunciation_screen.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -125,6 +128,28 @@ class SettingsScreen extends ConsumerWidget {
                     ),
                   ),
                   const SizedBox(height: 32),
+                  const _Section(
+                    label: 'LISTENING',
+                    child: ListeningSettings(),
+                  ),
+                  const SizedBox(height: 32),
+                  _Section(
+                    label: 'SPOKEN TEXT',
+                    child: Column(
+                      children: [
+                        const TextCleanupSettings(),
+                        Divider(
+                          height: 1,
+                          color: Theme.of(context)
+                              .colorScheme
+                              .outlineVariant
+                              .withValues(alpha: 0.3),
+                        ),
+                        const _PronunciationsTile(),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 32),
                   Padding(
                     padding: const EdgeInsets.only(left: 8.0, bottom: 8.0),
                     child: Text(
@@ -200,6 +225,72 @@ class SettingsScreen extends ConsumerWidget {
   }
 }
 
+/// A labelled card, the unit this screen is built from.
+class _Section extends StatelessWidget {
+  final String label;
+  final Widget child;
+
+  const _Section({required this.label, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 8.0, bottom: 8.0),
+          child: Text(
+            label,
+            style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: Theme.of(context).colorScheme.primary,
+                  fontWeight: FontWeight.bold,
+                ),
+          ),
+        ),
+        Card(
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(
+              color: Theme.of(context)
+                  .colorScheme
+                  .outlineVariant
+                  .withValues(alpha: 0.5),
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: child,
+        ),
+      ],
+    );
+  }
+}
+
+class _PronunciationsTile extends ConsumerWidget {
+  const _PronunciationsTile();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final count = ref.watch(pronunciationProvider).length;
+
+    return ListTile(
+      leading: const Icon(Icons.record_voice_over_outlined),
+      title: const Text('Pronunciations'),
+      subtitle: Text(
+        count == 0
+            ? 'Teach the voice names and words it gets wrong.'
+            : count == 1
+                ? '1 word'
+                : '$count words',
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const PronunciationScreen()),
+      ),
+    );
+  }
+}
+
 class _BackupSection extends ConsumerWidget {
   const _BackupSection();
 
@@ -214,7 +305,8 @@ class _BackupSection extends ConsumerWidget {
           leading: const Icon(Icons.save_alt_rounded),
           title: const Text('Save a backup'),
           subtitle: const Text(
-            'Books, positions, bookmarks and streaks in one file.',
+            'Books, positions, bookmarks, shelves, pronunciations and '
+            'streaks in one file.',
           ),
           enabled: !backup.isBusy,
           onTap: () => ref.read(backupProvider.notifier).exportBackup(),

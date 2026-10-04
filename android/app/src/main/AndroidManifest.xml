@@ -3,11 +3,24 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- Folder import only. Picking single files goes through the system
+         picker and needs neither of these. From Android 11 an app sees only
+         media files in shared storage without "All files access", and book
+         files are not media. Requested when the user first imports a folder,
+         never at startup. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        xmlns:tools="http://schemas.android.com/tools"
+        tools:ignore="ScopedStorage"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29"/>
 
+    <!-- requestLegacyExternalStorage only has an effect on Android 10, where
+         it is what lets READ_EXTERNAL_STORAGE list a folder by path. -->
     <application
         android:label="Narrately"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:requestLegacyExternalStorage="true">
         
         <service android:name="com.ryanheise.audioservice.AudioService"
             android:foregroundServiceType="mediaPlayback"

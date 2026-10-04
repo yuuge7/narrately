@@ -4,8 +4,12 @@ import '../services/book_parse_exception.dart';
 import 'database_provider.dart';
 import 'epub_providers.dart';
 import 'library_progress_provider.dart';
+import 'listening_totals_provider.dart';
 import 'player_provider.dart';
+import 'pronunciation_provider.dart';
 import 'recent_playback_provider.dart';
+import 'settings_provider.dart';
+import 'shelf_provider.dart';
 import 'stats_provider.dart';
 
 class BackupState {
@@ -19,7 +23,7 @@ class BackupState {
 /// Saving the library to a file and putting it back.
 ///
 /// The backup is the sqflite database itself: books, chapter text, positions,
-/// bookmarks, streaks and settings, all in one file. Cover images live beside
+/// bookmarks, shelves, pronunciations, streaks and settings, all in one file. Cover images live beside
 /// it in the app's own storage and are not included, so a backup restored onto
 /// a fresh install shows placeholder covers — the text, which is what gets
 /// read aloud, is all in the database.
@@ -80,6 +84,11 @@ class BackupNotifier extends Notifier<BackupState> {
       ref.invalidate(playerProvider);
       ref.invalidate(recentPlaybackProvider);
       ref.invalidate(libraryProgressProvider);
+      ref.invalidate(settingsProvider);
+      ref.invalidate(pronunciationProvider);
+      ref.invalidate(shelfProvider);
+      ref.invalidate(bookListenTotalsProvider);
+      ref.invalidate(languageListenTotalsProvider);
       await ref.read(libraryProvider.notifier).reload();
       await ref.read(statsProvider.notifier).reload();
 

@@ -125,6 +125,26 @@ void main() {
       expect(EpubParserService.isFrontMatter('Title Page', 'x', 1000), isTrue);
     });
 
+    test('isFrontMatter flags Romanian publisher sections by title', () {
+      expect(EpubParserService.isFrontMatter('Cuprins', 'x', 1000), isTrue);
+      expect(EpubParserService.isFrontMatter('Copertă', 'x', 1000), isTrue);
+      expect(
+        EpubParserService.isFrontMatter('Pagina de titlu', 'x', 1000),
+        isTrue,
+      );
+      expect(
+        EpubParserService.isFrontMatter('Caseta tehnica', 'x', 1000),
+        isTrue,
+      );
+    });
+
+    test('isFrontMatter flags a short Romanian licence notice', () {
+      const notice = 'Toate drepturile rezervate Editurii Exemplu. '
+          'Descrierea CIP a Bibliotecii Naționale a României.';
+
+      expect(EpubParserService.isFrontMatter('Fără titlu', notice, 30), isTrue);
+    });
+
     test('isFrontMatter flags a short section carrying a licence notice', () {
       const notice = 'Copyright 2014 epubBooks. All Rights Reserved.';
 

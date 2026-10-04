@@ -48,6 +48,12 @@ class TtsService {
     await _flutterTts.setPitch(pitch);
   }
 
+  /// 0.0 to 1.0. Takes effect from the next utterance; the engine cannot
+  /// change the volume of one it is already speaking.
+  Future<void> setVolume(double volume) async {
+    await _flutterTts.setVolume(volume);
+  }
+
   Future<List<Map<String, String>>> getVoices() async {
     final voices = await _flutterTts.getVoices;
     if (voices == null) return [];

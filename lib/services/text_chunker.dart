@@ -79,6 +79,16 @@ List<TextChunk> chunkWithOffsets(String text) {
   var i = 0;
 
   while (i < text.length) {
+    // A blank line ends a chunk whether or not the text before it ends in
+    // punctuation. Headings rarely do, and without this a chapter title ran
+    // straight into the first sentence under it with no pause between them.
+    if (text[i] == '\n' && _startsBlankLine(text, i)) {
+      _addChunk(chunks, text, start, i);
+      start = i;
+      i++;
+      continue;
+    }
+
     if (!_isTerminator(text[i])) {
       i++;
       continue;
@@ -129,6 +139,24 @@ int chunkIndexForOffset(List<TextChunk> chunks, int offset) {
   }
 
   return result;
+}
+
+/// True when the newline at [index] is followed by a line with nothing on it.
+bool _startsBlankLine(String text, int index) {
+  var next = index + 1;
+  while (next < text.length &&
+      (text[next] == ' ' || text[next] == '\t' || text[next] == '\r')) {
+    next++;
+  }
+  return next < text.length && text[next] == '\n';
+}
+
+/// True when a paragraph boundary lies between two chunks of [text]: the gap
+/// from the end of [previous] to the start of [next] contains a line break.
+bool startsNewParagraph(String text, TextChunk previous, TextChunk next) {
+  final from = previous.end.clamp(0, text.length);
+  final to = next.start.clamp(from, text.length);
+  return text.substring(from, to).contains('\n');
 }
 
 /// [termStart] is the first terminator character, [afterTerm] the first

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -7,7 +9,7 @@ import '../services/book_parse_exception.dart';
 import '../services/book_parser.dart';
 import '../services/file_picker_service.dart';
 import 'database_provider.dart';
-import 'library_progress_provider.dart';
+import 'shelf_provider.dart';
 
 final filePickerServiceProvider = Provider<FilePickerService>((ref) {
   return FilePickerService();
@@ -70,6 +72,12 @@ class LibraryState {
   LibraryState clearNotice() => withMessages(error: errorMessage);
 }
 
+/// The progress shown on the library cards is not refreshed from here.
+/// `libraryProgressProvider` watches the list of books, so it recomputes
+/// whenever a book is added or removed; invalidating it as well is a
+/// provider reaching back into its own dependent, which Riverpod rejects in
+/// debug builds and which used to replace the "Imported 3 books" notice with
+/// a circular-dependency error.
 class LibraryNotifier extends Notifier<LibraryState> {
   @override
   LibraryState build() {
@@ -89,21 +97,68 @@ class LibraryNotifier extends Notifier<LibraryState> {
   Future<void> reload() async {
     state = const LibraryState();
     await _init();
-    ref.invalidate(libraryProgressProvider);
   }
 
   /// Imports one or more picked books.
-  ///
-  /// Each file is handled on its own: one unreadable PDF in a selection of six
-  /// no longer aborts the other five, and the result says what happened to
-  /// each group.
   Future<void> importBooks() async {
     state = state.withMessages(status: 'Reading files…').copyWith(isImporting: true);
 
     try {
       final picker = ref.read(filePickerServiceProvider);
-      final paths = await picker.pickBookFiles();
+      await _importPaths(await picker.pickBookFiles());
+    } catch (e) {
+      state = state
+          .withMessages(error: describeError(e))
+          .copyWith(isImporting: false);
+    }
+  }
 
+  /// Whether a folder can be walked for books. See
+  /// [FilePickerService.hasFolderAccess] for why this is a separate question
+  /// from picking files.
+  Future<bool> hasFolderAccess() =>
+      ref.read(filePickerServiceProvider).hasFolderAccess();
+
+  Future<bool> requestFolderAccess() =>
+      ref.read(filePickerServiceProvider).requestFolderAccess();
+
+  /// Imports every book in a folder the user picks, subfolders included.
+  Future<void> importFolder() async {
+    state = state
+        .withMessages(status: 'Looking for books…')
+        .copyWith(isImporting: true);
+
+    try {
+      final picker = ref.read(filePickerServiceProvider);
+      final folder = await picker.pickBookFolder();
+      if (folder == null) {
+        state = state.withMessages().copyWith(isImporting: false);
+        return;
+      }
+
+      final paths = await compute(findBookFiles, folder);
+      if (paths.isEmpty) {
+        state = state
+            .withMessages(
+              error: 'No EPUB, PDF or text files were found in that folder.',
+            )
+            .copyWith(isImporting: false);
+        return;
+      }
+
+      await _importPaths(paths);
+    } catch (e) {
+      state = state
+          .withMessages(error: describeError(e))
+          .copyWith(isImporting: false);
+    }
+  }
+
+  /// Each file is handled on its own: one unreadable PDF in a selection of six
+  /// no longer aborts the other five, and the result says what happened to
+  /// each group.
+  Future<void> _importPaths(List<String> paths) async {
+    try {
       if (paths.isEmpty) {
         state = state.withMessages().copyWith(isImporting: false);
         return;
@@ -156,7 +211,6 @@ class LibraryNotifier extends Notifier<LibraryState> {
         }
       }
 
-      ref.invalidate(libraryProgressProvider);
       state = state.withMessages(
         notice: _successSummary(imported, skipped),
         error: _failureSummary(failed),
@@ -236,6 +290,69 @@ class LibraryNotifier extends Notifier<LibraryState> {
     );
   }
 
+  /// Records the language a book turned out to be in, so the right voice is
+  /// chosen without detecting it again.
+  Future<void> setBookLanguage(String bookId, String language) async {
+    await ref.read(databaseServiceProvider).setBookLanguage(bookId, language);
+
+    for (final book in state.books) {
+      if (book.id == bookId) {
+        _replaceBook(book.copyWith(language: language));
+        return;
+      }
+    }
+  }
+
+  /// Saves edits to a book's title, author, language and cover.
+  ///
+  /// [newCoverSource] is an image the user picked; it is copied into the
+  /// app's storage and the cover it replaces is deleted. Returns false, with
+  /// the reason in [LibraryState.errorMessage], when the edit could not be
+  /// saved.
+  Future<bool> updateBookDetails(
+    Book book, {
+    required String title,
+    required String author,
+    required String? language,
+    String? newCoverSource,
+  }) async {
+    try {
+      var coverPath = book.coverImagePath;
+      if (newCoverSource != null) {
+        final appDocsDir = await getApplicationDocumentsDirectory();
+        coverPath = await compute(
+          saveCoverImage,
+          CoverRequest(sourcePath: newCoverSource, appDocsDir: appDocsDir.path),
+        );
+      }
+
+      final updated = book.withDetails(
+        title: title.trim().isEmpty ? book.title : title.trim(),
+        author: author.trim().isEmpty ? 'Unknown Author' : author.trim(),
+        language: language,
+        coverImagePath: coverPath,
+      );
+
+      await ref.read(databaseServiceProvider).updateBookDetails(updated);
+      _replaceBook(updated);
+
+      final oldCover = book.coverImagePath;
+      if (oldCover != null && oldCover != coverPath) {
+        try {
+          await File(oldCover).delete();
+        } on FileSystemException {
+          // Already gone, which is what was wanted.
+        }
+      }
+      return true;
+    } catch (e) {
+      state = state.copyWith(
+        errorMessage: 'Could not save the changes: ${describeError(e)}',
+      );
+      return false;
+    }
+  }
+
   /// Remembers the narration speed chosen while this book was open.
   Future<void> setBookSpeed(String bookId, double speed) async {
     final db = ref.read(databaseServiceProvider);
@@ -257,7 +374,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
       final currentBooks = List<Book>.from(state.books);
       currentBooks.removeWhere((b) => b.id == bookId);
       state = state.copyWith(books: currentBooks);
-      ref.invalidate(libraryProgressProvider);
+      ref.read(shelfProvider.notifier).forgetBook(bookId);
     } catch (e) {
       state = state.copyWith(errorMessage: 'Failed to delete book: ${describeError(e)}');
     }

@@ -6,9 +6,15 @@ import '../providers/player_provider.dart';
 import '../providers/stats_provider.dart';
 import '../providers/epub_providers.dart';
 import '../providers/bookmark_provider.dart';
+import '../providers/settings_provider.dart';
 import '../models/book.dart';
 import '../models/chapter.dart';
+import '../services/listening_estimate.dart';
+import '../services/voice_matcher.dart';
 import 'book_search_screen.dart';
+import 'pronunciation_screen.dart';
+
+enum _PlayerMenu { search, pronunciation }
 
 class PlayerScreen extends ConsumerStatefulWidget {
   const PlayerScreen({super.key});
@@ -27,6 +33,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final notifier = ref.read(playerProvider.notifier);
     final chapter = playerState.currentChapter;
     final fontSize = ref.watch(statsProvider).stats?.preferredFontSize ?? 18.0;
+    final skipWords = ref.watch(settingsProvider.select((s) => s.skipWords));
 
     ref.listen(statsProvider, (previous, next) {
       if (previous?.stats?.goalReachedToday == false &&
@@ -71,21 +78,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 : () => _showAddBookmarkDialog(context, ref, playerState),
           ),
           IconButton(
-            icon: const Icon(Icons.search),
-            tooltip: 'Search in book',
-            onPressed: chapter == null
-                ? null
-                : () {
-                    final book = _bookFor(ref, chapter);
-                    if (book == null) return;
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => BookSearchScreen(book: book),
-                      ),
-                    );
-                  },
-          ),
-          IconButton(
             icon: Icon(
               Icons.timer,
               color: playerState.hasSleepTimer ? Colors.orange : null,
@@ -104,6 +96,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               tooltip: 'Chapters',
               onPressed: () => Scaffold.of(context).openEndDrawer(),
             ),
+          ),
+          PopupMenuButton<_PlayerMenu>(
+            tooltip: 'More',
+            enabled: chapter != null,
+            onSelected: (item) {
+              if (chapter == null) return;
+              switch (item) {
+                case _PlayerMenu.search:
+                  _openSearch(context, ref, chapter);
+                case _PlayerMenu.pronunciation:
+                  _fixPronunciation(context, ref, playerState);
+              }
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: _PlayerMenu.search,
+                child: ListTile(
+                  leading: Icon(Icons.search),
+                  title: Text('Search in book'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+              PopupMenuItem(
+                value: _PlayerMenu.pronunciation,
+                child: ListTile(
+                  leading: Icon(Icons.record_voice_over_outlined),
+                  title: Text('Fix a pronunciation'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -163,7 +186,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                           value: (playerState.currentChunkIndex + 1) /
                               playerState.currentChunks.length,
                         ),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 8),
+                      _TimeLeft(state: playerState),
+                      const SizedBox(height: 8),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                         children: [
@@ -174,7 +199,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                             tooltip: 'Previous Chapter',
                           ),
                           IconButton(
-                            icon: const Icon(Icons.replay_10),
+                            icon: Icon(_rewindIcon(skipWords)),
                             iconSize: 42,
                             onPressed: () => notifier.rewind(),
                             tooltip: 'Rewind',
@@ -193,7 +218,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                             ),
                           ),
                           IconButton(
-                            icon: const Icon(Icons.forward_10),
+                            icon: Icon(_forwardIcon(skipWords)),
                             iconSize: 42,
                             onPressed: () => notifier.fastForward(),
                             tooltip: 'Fast Forward',
@@ -219,6 +244,73 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       if (book.id == chapter.bookId) return book;
     }
     return null;
+  }
+
+  /// The numbered icons only exist for ten and thirty seconds, so the other
+  /// skip sizes get the plain arrows rather than a number that would be wrong.
+  static IconData _rewindIcon(int skipWords) {
+    switch (skipWords) {
+      case 25:
+        return Icons.replay_10;
+      case 75:
+        return Icons.replay_30;
+      default:
+        return Icons.fast_rewind_rounded;
+    }
+  }
+
+  static IconData _forwardIcon(int skipWords) {
+    switch (skipWords) {
+      case 25:
+        return Icons.forward_10;
+      case 75:
+        return Icons.forward_30;
+      default:
+        return Icons.fast_forward_rounded;
+    }
+  }
+
+  void _openSearch(BuildContext context, WidgetRef ref, Chapter chapter) {
+    final book = _bookFor(ref, chapter);
+    if (book == null) return;
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => BookSearchScreen(book: book)),
+    );
+  }
+
+  /// Opens the pronunciation editor on the word being spoken, which is nearly
+  /// always the one the listener just heard go wrong.
+  Future<void> _fixPronunciation(
+    BuildContext context,
+    WidgetRef ref,
+    PlayerState state,
+  ) async {
+    final chapter = state.currentChapter;
+    if (chapter == null) return;
+
+    String? word;
+    final spoken = ref.read(spokenWordProvider);
+    if (spoken != null &&
+        spoken.chunkIndex < state.currentChunks.length &&
+        spoken.chunkIndex == state.currentChunkIndex) {
+      final text = state.currentChunks[spoken.chunkIndex].text;
+      if (spoken.start >= 0 && spoken.end <= text.length && spoken.start < spoken.end) {
+        word = text
+            .substring(spoken.start, spoken.end)
+            .replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '');
+      }
+    }
+
+    await ref.read(playerProvider.notifier).pause();
+    if (!context.mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => PronunciationDialog(
+        initialPattern: word == null || word.isEmpty ? null : word,
+        initialLanguage: primaryLanguageCode(_bookFor(ref, chapter)?.language),
+      ),
+    );
   }
 
   Future<void> _showAddBookmarkDialog(
@@ -494,6 +586,63 @@ class _VoiceSettingsSheetState extends State<_VoiceSettingsSheet> {
           const SizedBox(height: 32),
         ],
       ),
+    );
+  }
+}
+
+/// How much listening is left in the chapter and in the book.
+///
+/// Worked out from the words remaining and the pace the engine has actually
+/// been reading at, so it follows the speed setting and settles down as more
+/// of the book is heard.
+class _TimeLeft extends ConsumerWidget {
+  final PlayerState state;
+
+  const _TimeLeft({required this.state});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final chapter = state.currentChapter;
+    if (chapter == null || state.currentChunks.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    Book? book;
+    for (final candidate in ref.watch(libraryProvider).books) {
+      if (candidate.id == chapter.bookId) book = candidate;
+    }
+
+    final pace = wordsPerMinuteFor(
+      ref.watch(settingsProvider.select((s) => s.wordsPerMinute)),
+      primaryLanguageCode(book?.language),
+    );
+
+    final chunks = state.currentChunks;
+    final offset =
+        chunks[state.currentChunkIndex.clamp(0, chunks.length - 1)].start;
+
+    Duration timeFor(int words) => durationForWords(
+          words,
+          wordsPerMinute: pace,
+          speed: state.playbackSpeed,
+        );
+
+    final chapterLeft = timeFor(remainingWordsInChapter(chapter, offset));
+    final bookLeft = book == null
+        ? null
+        : timeFor(remainingWordsInBook(book, chapter, offset));
+
+    final style = Theme.of(context).textTheme.bodySmall?.copyWith(
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        );
+
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text('Chapter · ${formatDuration(chapterLeft)} left', style: style),
+        if (bookLeft != null)
+          Text('Book · ${formatDuration(bookLeft)} left', style: style),
+      ],
     );
   }
 }

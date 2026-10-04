@@ -4,10 +4,12 @@ import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/book.dart';
 import '../models/chapter.dart';
+import '../models/pronunciation.dart';
+import '../models/shelf.dart';
 import '../models/user_stats.dart';
 
 class DatabaseService {
-  static const int _schemaVersion = 9;
+  static const int _schemaVersion = 10;
 
   Database? _db;
   Future<Database>? _opening;
@@ -139,6 +141,56 @@ class DatabaseService {
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks (book_id)',
     );
+
+    // One row per setting. `user_stats` is a single row that two notifiers
+    // rewrite whole, so narration settings are kept out of it.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS pronunciations (
+        id TEXT PRIMARY KEY,
+        pattern TEXT,
+        replacement TEXT,
+        language TEXT,
+        case_sensitive INTEGER DEFAULT 0,
+        created_at TEXT
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS shelves (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        created_at TEXT
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS book_shelves (
+        book_id TEXT,
+        shelf_id TEXT,
+        PRIMARY KEY (book_id, shelf_id),
+        FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE,
+        FOREIGN KEY (shelf_id) REFERENCES shelves (id) ON DELETE CASCADE
+      )
+    ''');
+
+    // Deliberately not tied to `books`: time spent on a book that was later
+    // deleted still counts towards the totals.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS book_listening (
+        book_id TEXT,
+        date TEXT,
+        seconds INTEGER DEFAULT 0,
+        language TEXT,
+        PRIMARY KEY (book_id, date)
+      )
+    ''');
   }
 
   Future<void> _addMissingColumns(Database db) async {
@@ -236,6 +288,34 @@ class DatabaseService {
     );
   }
 
+  /// Stores the language a book is narrated in. Null puts it back to unknown,
+  /// which lets the next playback detect it from the text again.
+  Future<void> setBookLanguage(String bookId, String? language) async {
+    final db = await _database;
+    await db.update(
+      'books',
+      {'language': language},
+      where: 'id = ?',
+      whereArgs: [bookId],
+    );
+  }
+
+  /// Saves the details the user can edit by hand. Chapters are left alone.
+  Future<void> updateBookDetails(Book book) async {
+    final db = await _database;
+    await db.update(
+      'books',
+      {
+        'title': book.title,
+        'author': book.author,
+        'language': book.language,
+        'cover_image_path': book.coverImagePath,
+      },
+      where: 'id = ?',
+      whereArgs: [book.id],
+    );
+  }
+
   Future<void> deleteBook(String bookId) async {
     final db = await _database;
 
@@ -264,6 +344,7 @@ class DatabaseService {
     // children explicitly rather than relying on the cascade.
     await db.transaction((txn) async {
       await txn.delete('bookmarks', where: 'book_id = ?', whereArgs: [bookId]);
+      await txn.delete('book_shelves', where: 'book_id = ?', whereArgs: [bookId]);
       await txn.delete('playback_state', where: 'book_id = ?', whereArgs: [bookId]);
       await txn.delete('chapters', where: 'book_id = ?', whereArgs: [bookId]);
       await txn.delete('books', where: 'id = ?', whereArgs: [bookId]);
@@ -404,6 +485,200 @@ class DatabaseService {
   Future<void> deleteBookmark(String id) async {
     final db = await _database;
     await db.delete('bookmarks', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ----------------------------------------------------------------- settings
+
+  Future<Map<String, String>> getSettings() async {
+    final db = await _database;
+    final rows = await db.query('settings');
+    return {
+      for (final row in rows)
+        row['key'] as String: (row['value'] as String?) ?? '',
+    };
+  }
+
+  Future<void> setSetting(String key, String value) async {
+    final db = await _database;
+    await db.insert(
+      'settings',
+      {'key': key, 'value': value},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  // ----------------------------------------------------------- pronunciations
+
+  Future<List<Pronunciation>> getPronunciations() async {
+    final db = await _database;
+    final rows = await db.query('pronunciations', orderBy: 'created_at ASC');
+    return rows.map(Pronunciation.fromMap).toList();
+  }
+
+  Future<void> savePronunciation(Pronunciation entry) async {
+    final db = await _database;
+    final existing = await db.query(
+      'pronunciations',
+      columns: ['created_at'],
+      where: 'id = ?',
+      whereArgs: [entry.id],
+    );
+    // Editing an entry must not move it to the end of the list.
+    final createdAt = existing.isNotEmpty
+        ? existing.first['created_at'] as String?
+        : null;
+
+    await db.insert(
+      'pronunciations',
+      {
+        ...entry.toMap(),
+        'created_at': createdAt ?? DateTime.now().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> deletePronunciation(String id) async {
+    final db = await _database;
+    await db.delete('pronunciations', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ------------------------------------------------------------------ shelves
+
+  Future<List<Shelf>> getShelves() async {
+    final db = await _database;
+    final rows = await db.query('shelves', orderBy: 'created_at ASC');
+    return rows.map(Shelf.fromMap).toList();
+  }
+
+  /// Inserts a shelf, or renames it when the id is already there.
+  Future<void> saveShelf(Shelf shelf) async {
+    final db = await _database;
+    final updated = await db.update(
+      'shelves',
+      {'name': shelf.name},
+      where: 'id = ?',
+      whereArgs: [shelf.id],
+    );
+    if (updated > 0) return;
+
+    await db.insert('shelves', {
+      ...shelf.toMap(),
+      'created_at': DateTime.now().toIso8601String(),
+    });
+  }
+
+  Future<void> deleteShelf(String shelfId) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      await txn.delete(
+        'book_shelves',
+        where: 'shelf_id = ?',
+        whereArgs: [shelfId],
+      );
+      await txn.delete('shelves', where: 'id = ?', whereArgs: [shelfId]);
+    });
+  }
+
+  /// The books on each shelf, keyed by shelf id.
+  Future<Map<String, Set<String>>> getShelfBooks() async {
+    final db = await _database;
+    final rows = await db.query('book_shelves');
+    final result = <String, Set<String>>{};
+    for (final row in rows) {
+      result
+          .putIfAbsent(row['shelf_id'] as String, () => <String>{})
+          .add(row['book_id'] as String);
+    }
+    return result;
+  }
+
+  /// Puts [bookId] on exactly the shelves in [shelfIds].
+  Future<void> setBookShelves(String bookId, Set<String> shelfIds) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      await txn.delete(
+        'book_shelves',
+        where: 'book_id = ?',
+        whereArgs: [bookId],
+      );
+      for (final shelfId in shelfIds) {
+        await txn.insert(
+          'book_shelves',
+          {'book_id': bookId, 'shelf_id': shelfId},
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+    });
+  }
+
+  // ------------------------------------------------------- per-book listening
+
+  /// Adds [seconds] to what was listened to in [bookId] on [dateStr].
+  Future<void> addBookListenTime(
+    String bookId,
+    String dateStr,
+    int seconds,
+    String? language,
+  ) async {
+    final db = await _database;
+
+    // Update, then insert if there was nothing to update. `INSERT ... ON
+    // CONFLICT DO UPDATE` would be one statement, but it needs SQLite 3.24
+    // and the system library is older than that up to Android 10.
+    await db.transaction((txn) async {
+      final updated = await txn.rawUpdate(
+        'UPDATE book_listening '
+        'SET seconds = seconds + ?, language = COALESCE(?, language) '
+        'WHERE book_id = ? AND date = ?',
+        [seconds, language, bookId, dateStr],
+      );
+      if (updated > 0) return;
+
+      await txn.insert('book_listening', {
+        'book_id': bookId,
+        'date': dateStr,
+        'seconds': seconds,
+        'language': language,
+      });
+    });
+  }
+
+  /// Total seconds listened per book, for every book ever played.
+  Future<Map<String, int>> getBookListenTotals() async {
+    final db = await _database;
+    final rows = await db.rawQuery(
+      'SELECT book_id, SUM(seconds) AS total FROM book_listening '
+      'GROUP BY book_id',
+    );
+    return {
+      for (final row in rows)
+        row['book_id'] as String: (row['total'] as int?) ?? 0,
+    };
+  }
+
+  /// Total seconds listened per language. Rows with no language are left
+  /// out: an unknown language is not a language.
+  Future<Map<String, int>> getLanguageListenTotals() async {
+    final db = await _database;
+    final rows = await db.rawQuery(
+      'SELECT language, SUM(seconds) AS total FROM book_listening '
+      'WHERE language IS NOT NULL GROUP BY language',
+    );
+    return {
+      for (final row in rows)
+        row['language'] as String: (row['total'] as int?) ?? 0,
+    };
+  }
+
+  /// Every second ever recorded, across all days.
+  Future<int> getTotalListenedSeconds() async {
+    final db = await _database;
+    final rows = await db.rawQuery(
+      'SELECT SUM(seconds) AS total FROM listening_history',
+    );
+    if (rows.isEmpty) return 0;
+    return (rows.first['total'] as int?) ?? 0;
   }
 
   /// The whole database as a file, for a backup the user keeps.
