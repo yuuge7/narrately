@@ -6,6 +6,7 @@ import 'package:narrately/main.dart';
 import 'package:narrately/providers/database_provider.dart';
 import 'package:narrately/services/database_service.dart';
 import 'package:narrately/models/book.dart';
+import 'package:narrately/models/playback_event.dart';
 import 'package:narrately/models/pronunciation.dart';
 import 'package:narrately/models/shelf.dart';
 import 'package:narrately/models/user_stats.dart';
@@ -70,14 +71,27 @@ class MockDatabaseService implements DatabaseService {
     String chapterId,
     int chunkIndex,
     int charOffset,
-    String note,
-  ) async {}
-  
+    String note, {
+    String kind = 'bookmark',
+  }) async {}
+
   @override
   Future<List<Map<String, dynamic>>> getBookmarks(String bookId) async => [];
-  
+
+  @override
+  Future<void> updateBookmark(String id, String note, String kind) async {}
+
   @override
   Future<void> deleteBookmark(String id) async {}
+
+  @override
+  Future<void> addPlaybackEvent(PlaybackEvent event) async {}
+
+  @override
+  Future<List<PlaybackEvent>> getPlaybackEvents(String bookId) async => [];
+
+  @override
+  Future<void> clearPlaybackState(String bookId) async {}
 
   @override
   Future<void> setBookLanguage(String bookId, String? language) async {}

@@ -4,12 +4,16 @@ import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/book.dart';
 import '../models/chapter.dart';
+import '../models/playback_event.dart';
 import '../models/pronunciation.dart';
 import '../models/shelf.dart';
 import '../models/user_stats.dart';
 
 class DatabaseService {
-  static const int _schemaVersion = 10;
+  static const int _schemaVersion = 11;
+
+  /// History kept per book. Older events are pruned as new ones arrive.
+  static const int _eventsPerBook = 400;
 
   Database? _db;
   Future<Database>? _opening;
@@ -134,6 +138,7 @@ class DatabaseService {
         char_offset INTEGER,
         note TEXT,
         created_at TEXT,
+        kind TEXT DEFAULT 'bookmark',
         FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
       )
     ''');
@@ -191,6 +196,25 @@ class DatabaseService {
         PRIMARY KEY (book_id, date)
       )
     ''');
+
+    // Plays, pauses, sleep timers: the listening history shown beside the
+    // bookmarks, so a listener who dozed off can find where they were.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS playback_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        book_id TEXT,
+        chapter_id TEXT,
+        char_offset INTEGER,
+        kind TEXT,
+        created_at INTEGER,
+        FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_playback_events_book '
+      'ON playback_events (book_id, created_at)',
+    );
   }
 
   Future<void> _addMissingColumns(Database db) async {
@@ -207,6 +231,7 @@ class DatabaseService {
     await _addColumn(db, 'playback_state', 'last_position_chars', 'INTEGER');
     await _addColumn(db, 'user_stats', 'library_sort', "TEXT DEFAULT 'added'");
     await _addColumn(db, 'bookmarks', 'char_offset', 'INTEGER');
+    await _addColumn(db, 'bookmarks', 'kind', "TEXT DEFAULT 'bookmark'");
   }
 
   Future<void> _addColumn(
@@ -231,8 +256,16 @@ class DatabaseService {
       final defaultStats = UserStats(
         lastListenedDate: DateTime.now().toIso8601String().split('T')[0],
       );
-      await db.insert('user_stats', defaultStats.toMap());
-      return defaultStats;
+      // On a fresh install the stats and the player both ask at launch, and
+      // both find no row. The second insert must not fail on the first one's
+      // row, so it is ignored and the row that won is read back.
+      await db.insert(
+        'user_stats',
+        defaultStats.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      final created = await db.query('user_stats', where: 'id = 1');
+      return created.isEmpty ? defaultStats : UserStats.fromMap(created.first);
     }
   }
 
@@ -344,6 +377,7 @@ class DatabaseService {
     // children explicitly rather than relying on the cascade.
     await db.transaction((txn) async {
       await txn.delete('bookmarks', where: 'book_id = ?', whereArgs: [bookId]);
+      await txn.delete('playback_events', where: 'book_id = ?', whereArgs: [bookId]);
       await txn.delete('book_shelves', where: 'book_id = ?', whereArgs: [bookId]);
       await txn.delete('playback_state', where: 'book_id = ?', whereArgs: [bookId]);
       await txn.delete('chapters', where: 'book_id = ?', whereArgs: [bookId]);
@@ -454,8 +488,9 @@ class DatabaseService {
     String chapterId,
     int chunkIndex,
     int charOffset,
-    String note,
-  ) async {
+    String note, {
+    String kind = 'bookmark',
+  }) async {
     final db = await _database;
     await db.insert(
       'bookmarks',
@@ -466,9 +501,21 @@ class DatabaseService {
         'chunk_index': chunkIndex,
         'char_offset': charOffset,
         'note': note,
+        'kind': kind,
         'created_at': DateTime.now().toIso8601String(),
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Renames a bookmark or changes what kind it is. Its place is left alone.
+  Future<void> updateBookmark(String id, String note, String kind) async {
+    final db = await _database;
+    await db.update(
+      'bookmarks',
+      {'note': note, 'kind': kind},
+      where: 'id = ?',
+      whereArgs: [id],
     );
   }
 
@@ -485,6 +532,44 @@ class DatabaseService {
   Future<void> deleteBookmark(String id) async {
     final db = await _database;
     await db.delete('bookmarks', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ---------------------------------------------------------- playback events
+
+  /// Records one event and trims the book's history to [_eventsPerBook].
+  Future<void> addPlaybackEvent(PlaybackEvent event) async {
+    final db = await _database;
+    await db.insert('playback_events', event.toMap());
+    await db.rawDelete(
+      'DELETE FROM playback_events WHERE book_id = ? AND id NOT IN '
+      '(SELECT id FROM playback_events WHERE book_id = ? '
+      'ORDER BY created_at DESC, id DESC LIMIT ?)',
+      [event.bookId, event.bookId, _eventsPerBook],
+    );
+  }
+
+  /// Newest first.
+  Future<List<PlaybackEvent>> getPlaybackEvents(String bookId) async {
+    final db = await _database;
+    final rows = await db.query(
+      'playback_events',
+      where: 'book_id = ?',
+      whereArgs: [bookId],
+      orderBy: 'created_at DESC, id DESC',
+    );
+    return [
+      for (final row in rows) ?PlaybackEvent.fromMap(row),
+    ];
+  }
+
+  /// Forgets where the listener is in a book, so it reads as not started.
+  Future<void> clearPlaybackState(String bookId) async {
+    final db = await _database;
+    await db.delete(
+      'playback_state',
+      where: 'book_id = ?',
+      whereArgs: [bookId],
+    );
   }
 
   // ----------------------------------------------------------------- settings

@@ -6,7 +6,7 @@ import '../models/book.dart';
 import '../widgets/chapter_list_item.dart';
 import '../providers/player_provider.dart';
 import '../providers/database_provider.dart';
-import 'player_screen.dart';
+import 'open_book.dart';
 import '../providers/epub_providers.dart';
 import '../providers/library_progress_provider.dart';
 import '../providers/listening_totals_provider.dart';
@@ -15,6 +15,7 @@ import '../providers/stats_provider.dart';
 import '../services/listening_estimate.dart';
 import '../services/reading_progress.dart';
 import '../services/voice_matcher.dart';
+import '../widgets/book_theme.dart';
 import '../widgets/shelf_sheet.dart';
 import 'book_search_screen.dart';
 import 'bookmarks_screen.dart';
@@ -44,6 +45,18 @@ class BookDetailScreen extends ConsumerWidget {
         ) ??
         _opened;
 
+    // Tinted with the cover's colours, like the player.
+    return BookTheme(book: book, child: _BookDetailView(book: book));
+  }
+}
+
+class _BookDetailView extends ConsumerWidget {
+  final Book book;
+
+  const _BookDetailView({required this.book});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     // Narration pace for this book's language, at the speed it is played at.
     final pace = wordsPerMinuteFor(
           ref.watch(settingsProvider.select((s) => s.wordsPerMinute)),
@@ -52,6 +65,9 @@ class BookDetailScreen extends ConsumerWidget {
         (book.playbackSpeed ??
             ref.watch(statsProvider).stats?.preferredSpeed ??
             1.0);
+
+    final progress =
+        ref.watch(libraryProgressProvider).value?[book.id] ?? BookProgress.none;
 
     return Scaffold(
       body: CustomScrollView(
@@ -175,10 +191,7 @@ class BookDetailScreen extends ConsumerWidget {
                     
                     if (context.mounted) {
                       Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => const PlayerScreen(),
-                          fullscreenDialog: true,
-                        ),
+                        playerRoute(),
                       );
                     }
                   },
@@ -192,10 +205,11 @@ class BookDetailScreen extends ConsumerWidget {
       ),
       floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _startListening(context, ref, book),
+        onPressed: () => openBookInPlayer(context, ref, book, play: true),
         icon: const Icon(Icons.play_arrow_rounded, size: 28),
-        label: const Text('START LISTENING', style: TextStyle(fontWeight: FontWeight.bold)),
-        elevation: 4,
+        label: Text(
+          progress.started && !progress.finished ? 'Resume' : 'Play',
+        ),
       ),
     );
   }
@@ -413,53 +427,6 @@ class BookDetailScreen extends ConsumerWidget {
       if (context.mounted) {
         Navigator.of(context).pop();
       }
-    }
-  }
-
-  Future<void> _startListening(
-    BuildContext context,
-    WidgetRef ref,
-    Book book,
-  ) async {
-    if (book.chapters.isEmpty) return;
-    
-    final db = ref.read(databaseServiceProvider);
-    final playbackState = await db.getPlaybackState(book.id);
-    
-    var chapterToPlay = book.chapters.first;
-    int chunkIndex = 0;
-    int? charOffset;
-    int? savedAtMs;
-
-    if (playbackState != null) {
-      final lastChapterId = playbackState['last_chapter_id'] as String?;
-      final lastChunkIndex = playbackState['last_position_words'] as int?;
-
-      if (lastChapterId != null) {
-        try {
-          chapterToPlay = book.chapters.firstWhere((c) => c.id == lastChapterId);
-          chunkIndex = lastChunkIndex ?? 0;
-          charOffset = playbackState['last_position_chars'] as int?;
-          savedAtMs = playbackState['updated_at'] as int?;
-        } catch (_) {
-          // ignore if not found
-        }
-      }
-    }
-
-    ref.read(playerProvider.notifier).playChapter(
-          chapterToPlay,
-          startingChunkIndex: chunkIndex,
-          startingCharOffset: charOffset,
-          savedAtMs: savedAtMs,
-        );
-    if (context.mounted) {
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => const PlayerScreen(),
-          fullscreenDialog: true,
-        ),
-      );
     }
   }
 }

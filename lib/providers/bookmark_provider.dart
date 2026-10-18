@@ -1,29 +1,61 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'database_provider.dart';
 import 'package:uuid/uuid.dart';
 
-final bookmarksProvider = FutureProvider.family<List<Map<String, dynamic>>, String>((ref, bookId) async {
+import '../models/bookmark.dart';
+import '../models/playback_event.dart';
+import 'database_provider.dart';
+
+final bookmarksProvider =
+    FutureProvider.family<List<Bookmark>, String>((ref, bookId) async {
   final db = ref.read(databaseServiceProvider);
-  return await db.getBookmarks(bookId);
+  final rows = await db.getBookmarks(bookId);
+  return [for (final row in rows) Bookmark.fromMap(row)];
+});
+
+/// The book's listening history, newest first. Invalidated by the player
+/// each time it records an event.
+final playbackEventsProvider =
+    FutureProvider.family<List<PlaybackEvent>, String>((ref, bookId) {
+  return ref.read(databaseServiceProvider).getPlaybackEvents(bookId);
 });
 
 class BookmarkNotifier extends Notifier<void> {
   @override
   void build() {}
-  
+
   Future<void> addBookmark(
     String bookId,
     String chapterId,
     int chunkIndex,
     int charOffset,
-    String note,
-  ) async {
+    String note, {
+    BookmarkKind kind = BookmarkKind.bookmark,
+  }) async {
     final db = ref.read(databaseServiceProvider);
     final id = const Uuid().v4();
-    await db.addBookmark(id, bookId, chapterId, chunkIndex, charOffset, note);
+    await db.addBookmark(
+      id,
+      bookId,
+      chapterId,
+      chunkIndex,
+      charOffset,
+      note,
+      kind: bookmarkKindKey(kind),
+    );
     ref.invalidate(bookmarksProvider(bookId));
   }
-  
+
+  Future<void> updateBookmark(
+    Bookmark bookmark, {
+    required String note,
+    required BookmarkKind kind,
+  }) async {
+    await ref
+        .read(databaseServiceProvider)
+        .updateBookmark(bookmark.id, note, bookmarkKindKey(kind));
+    ref.invalidate(bookmarksProvider(bookmark.bookId));
+  }
+
   Future<void> deleteBookmark(String bookId, String bookmarkId) async {
     final db = ref.read(databaseServiceProvider);
     await db.deleteBookmark(bookmarkId);

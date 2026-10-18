@@ -30,6 +30,26 @@ Book _book() {
   );
 }
 
+void _fractionOfBookTests() {
+  group('fractionOfBook', () {
+    test('weights the position by words, like the saved progress', () {
+      final book = _book();
+      expect(fractionOfBook(book, 'c1', 0), 0);
+      // Halfway through the 300-word middle chapter: 100 + 150 of 500.
+      final middle = book.chapters[1].textContent.length ~/ 2;
+      expect(fractionOfBook(book, 'c2', middle), closeTo(0.5, 0.01));
+      expect(
+        fractionOfBook(book, 'c3', book.chapters[2].textContent.length),
+        1.0,
+      );
+    });
+
+    test('is zero for a chapter that is not in the book', () {
+      expect(fractionOfBook(_book(), 'gone', 10), 0);
+    });
+  });
+}
+
 Map<String, dynamic> _state(String chapterId, int? chars, {int updatedAt = 5}) {
   return {
     'book_id': 'b1',
@@ -41,6 +61,8 @@ Map<String, dynamic> _state(String chapterId, int? chars, {int updatedAt = 5}) {
 }
 
 void main() {
+  _fractionOfBookTests();
+
   group('progressFor', () {
     test('a book never opened has no progress', () {
       final progress = progressFor(_book(), null);

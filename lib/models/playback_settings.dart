@@ -19,6 +19,10 @@ class PlaybackSettings {
   /// Lower the volume over the last minute of a timed sleep timer.
   final bool sleepFade;
 
+  /// Shaking the phone starts a timed sleep timer over, and brings back
+  /// narration that one has just stopped.
+  final bool shakeToReset;
+
   final bool skipFootnotes;
   final bool skipUrls;
   final bool skipPageFurniture;
@@ -36,6 +40,7 @@ class PlaybackSettings {
     this.autoRewind = true,
     this.dialoguePitch = 1.0,
     this.sleepFade = true,
+    this.shakeToReset = true,
     this.skipFootnotes = true,
     this.skipUrls = true,
     this.skipPageFurniture = true,
@@ -49,6 +54,7 @@ class PlaybackSettings {
   static const String keyAutoRewind = 'auto_rewind';
   static const String keyDialoguePitch = 'dialogue_pitch';
   static const String keySleepFade = 'sleep_fade';
+  static const String keyShakeToReset = 'shake_reset';
   static const String keySkipFootnotes = 'skip_footnotes';
   static const String keySkipUrls = 'skip_urls';
   static const String keySkipPageFurniture = 'skip_page_furniture';
@@ -83,6 +89,7 @@ class PlaybackSettings {
       dialoguePitch: double.tryParse(map[keyDialoguePitch] ?? '') ??
           defaults.dialoguePitch,
       sleepFade: _bool(map[keySleepFade], defaults.sleepFade),
+      shakeToReset: _bool(map[keyShakeToReset], defaults.shakeToReset),
       skipFootnotes: _bool(map[keySkipFootnotes], defaults.skipFootnotes),
       skipUrls: _bool(map[keySkipUrls], defaults.skipUrls),
       skipPageFurniture:
@@ -106,6 +113,7 @@ class PlaybackSettings {
     bool? autoRewind,
     double? dialoguePitch,
     bool? sleepFade,
+    bool? shakeToReset,
     bool? skipFootnotes,
     bool? skipUrls,
     bool? skipPageFurniture,
@@ -119,6 +127,7 @@ class PlaybackSettings {
       autoRewind: autoRewind ?? this.autoRewind,
       dialoguePitch: dialoguePitch ?? this.dialoguePitch,
       sleepFade: sleepFade ?? this.sleepFade,
+      shakeToReset: shakeToReset ?? this.shakeToReset,
       skipFootnotes: skipFootnotes ?? this.skipFootnotes,
       skipUrls: skipUrls ?? this.skipUrls,
       skipPageFurniture: skipPageFurniture ?? this.skipPageFurniture,

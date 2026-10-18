@@ -1,8 +1,13 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
+
 import '../models/book.dart';
 import '../services/reading_progress.dart';
+import '../theme/app_theme.dart';
+import '../theme/shapes.dart';
+import 'cover_art.dart';
+import 'expressive.dart';
 
+/// One book in the library grid: the cover, how far in, and the title.
 class BookCard extends StatelessWidget {
   final Book book;
   final BookProgress progress;
@@ -19,11 +24,15 @@ class BookCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        onLongPress: onLongPress,
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    return InkWell(
+      onTap: onTap,
+      onLongPress: onLongPress,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.all(4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -31,98 +40,46 @@ class BookCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  _CoverImage(path: book.coverImagePath),
+                  CoverArt(book: book, radius: 18, decodeWidth: 400),
                   if (progress.finished)
                     Positioned(
-                      top: 6,
-                      right: 6,
-                      child: _FinishedBadge(),
+                      top: 8,
+                      right: 8,
+                      child: ShapedIcon(
+                        icon: Icons.check_rounded,
+                        shape: softCookieShape,
+                        background: scheme.primary,
+                        foreground: scheme.onPrimary,
+                        size: 28,
+                      ),
                     ),
                 ],
               ),
             ),
-            if (progress.started)
-              LinearProgressIndicator(
-                value: progress.fraction,
-                minHeight: 4,
-                backgroundColor:
-                    Theme.of(context).colorScheme.surfaceContainerHighest,
+            const SizedBox(height: 8),
+            if (progress.started && !progress.finished) ...[
+              ProgressLine(value: progress.fraction),
+              const SizedBox(height: 6),
+            ],
+            Text(
+              book.title,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontFamily: serifFamily,
+                fontWeight: FontWeight.w500,
               ),
-            Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    book.title,
-                    style: Theme.of(context).textTheme.titleSmall,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    _subtitle(),
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            Text(
+              book.author,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
               ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
           ],
         ),
-      ),
-    );
-  }
-
-  String _subtitle() {
-    if (!progress.started) return book.author;
-    if (progress.finished) return 'Finished · ${book.author}';
-    return '${(progress.fraction * 100).round()}% · ${book.author}';
-  }
-}
-
-class _CoverImage extends StatelessWidget {
-  final String? path;
-
-  const _CoverImage({required this.path});
-
-  @override
-  Widget build(BuildContext context) {
-    final placeholder = Container(
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: const Icon(Icons.book, size: 48),
-    );
-
-    if (path == null) return placeholder;
-
-    // The cover file can be missing: it lives in the app's storage, which a
-    // restored backup does not bring with it.
-    return Image.file(
-      File(path!),
-      fit: BoxFit.cover,
-      errorBuilder: (context, error, stackTrace) => placeholder,
-    );
-  }
-}
-
-class _FinishedBadge extends StatelessWidget {
-  const _FinishedBadge();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.primary,
-        shape: BoxShape.circle,
-      ),
-      child: Icon(
-        Icons.check,
-        size: 14,
-        color: Theme.of(context).colorScheme.onPrimary,
       ),
     );
   }

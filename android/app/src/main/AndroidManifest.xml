@@ -3,6 +3,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- A short buzz when a shake keeps the sleep timer going. -->
+    <uses-permission android:name="android.permission.VIBRATE"/>
     <!-- Folder import only. Picking single files goes through the system
          picker and needs neither of these. From Android 11 an app sees only
          media files in shared storage without "All files access", and book
@@ -36,6 +38,20 @@
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </receiver>
+
+        <!-- Home screen widget, and the receiver its buttons talk to. -->
+        <receiver android:name=".NarratelyWidgetProvider"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/narrately_widget_info" />
+        </receiver>
+
+        <receiver android:name=".WidgetActionReceiver"
+            android:exported="false" />
 
         <activity
             android:name=".MainActivity"

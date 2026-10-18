@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 import '../models/book.dart';
 import '../models/chapter.dart';
+import '../models/playback_event.dart';
 import '../models/playback_settings.dart';
 import '../services/tts_service.dart';
 import '../services/text_chunker.dart';
@@ -13,7 +15,9 @@ import '../services/dialogue_detector.dart';
 import '../services/language_detector.dart';
 import '../services/listening_estimate.dart';
 import '../services/listening_summary.dart';
+import '../services/platform_bridge.dart';
 import '../services/speech_text.dart';
+import 'bookmark_provider.dart';
 import 'database_provider.dart';
 import 'epub_providers.dart';
 import 'library_progress_provider.dart';
@@ -59,6 +63,23 @@ final spokenWordProvider = NotifierProvider<SpokenWordNotifier, SpokenWord?>(() 
   return SpokenWordNotifier();
 });
 
+/// Where the listener was before a seek or a jump, so it can be undone.
+class JumpBack {
+  final String chapterId;
+  final int chapterIndex;
+  final int charOffset;
+
+  /// Estimated time into that chapter, for the "Back to 6:43" label.
+  final Duration position;
+
+  const JumpBack({
+    required this.chapterId,
+    required this.chapterIndex,
+    required this.charOffset,
+    required this.position,
+  });
+}
+
 class PlayerState {
   final Chapter? currentChapter;
   final bool isPlaying;
@@ -73,6 +94,9 @@ class PlayerState {
   /// Stop when the current chapter ends instead of rolling into the next one.
   final bool stopAtChapterEnd;
 
+  /// Set for a short while after a seek or a jump; see [JumpBack].
+  final JumpBack? jumpBack;
+
   const PlayerState({
     this.currentChapter,
     this.isPlaying = false,
@@ -84,6 +108,7 @@ class PlayerState {
     this.currentChunkIndex = 0,
     this.sleepTimerEndTime,
     this.stopAtChapterEnd = false,
+    this.jumpBack,
   });
 
   PlayerState copyWith({
@@ -97,6 +122,8 @@ class PlayerState {
     int? currentChunkIndex,
     DateTime? sleepTimerEndTime,
     bool? stopAtChapterEnd,
+    JumpBack? jumpBack,
+    bool clearJumpBack = false,
   }) {
     return PlayerState(
       currentChapter: currentChapter ?? this.currentChapter,
@@ -109,6 +136,7 @@ class PlayerState {
       currentChunkIndex: currentChunkIndex ?? this.currentChunkIndex,
       sleepTimerEndTime: sleepTimerEndTime ?? this.sleepTimerEndTime,
       stopAtChapterEnd: stopAtChapterEnd ?? this.stopAtChapterEnd,
+      jumpBack: clearJumpBack ? null : (jumpBack ?? this.jumpBack),
     );
   }
 
@@ -126,6 +154,7 @@ class PlayerState {
       currentChunkIndex: currentChunkIndex,
       sleepTimerEndTime: null,
       stopAtChapterEnd: false,
+      jumpBack: jumpBack,
     );
   }
 
@@ -193,6 +222,21 @@ class PlayerNotifier extends Notifier<PlayerState> {
   Timer? _listenTimer;
   int _unflushedSeconds = 0;
   Timer? _sleepTimer;
+  Timer? _jumpBackTimer;
+
+  /// Length of the timed sleep timer last set, which a shake starts over.
+  int _sleepMinutes = 0;
+
+  /// When a timed sleep timer last stopped the narration. A shake shortly
+  /// after brings it back, for the listener who was not quite asleep.
+  DateTime? _sleepEndedAt;
+  StreamSubscription<void>? _shakeSub;
+  Timer? _shakeGraceTimer;
+  static const Duration _shakeGrace = Duration(minutes: 2);
+  final PlatformBridge _bridge = const PlatformBridge();
+
+  /// How long the "Back to" chip stays offered after a jump.
+  static const Duration _jumpBackWindow = Duration(seconds: 30);
 
   AudioSession? _audioSession;
   StreamSubscription<AudioInterruptionEvent>? _interruptionSub;
@@ -260,6 +304,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _listenTimer?.cancel();
       _listenTimer = null;
       _cancelSleepTimer();
+      _stopWatchingShakes();
+      _jumpBackTimer?.cancel();
       _interruptionSub?.cancel();
       _noisySub?.cancel();
     });
@@ -325,7 +371,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
           session.interruptionEventStream.listen(_onInterruption);
       _noisySub = session.becomingNoisyEventStream.listen((_) {
         // Headphones pulled out. Continuing would play the book out loud.
-        if (state.isPlaying) pause();
+        if (state.isPlaying) pause(reason: PlaybackEventKind.unplugged);
       });
     } catch (e) {
       // Audio focus is a courtesy; playback must still work without it.
@@ -342,7 +388,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       // Keep the focus request alive. Abandoning it here unregisters the
       // listener that reports the focus coming back, so the call would end
       // and the book would stay silent.
-      pause(releaseFocus: false);
+      pause(releaseFocus: false, reason: PlaybackEventKind.interrupted);
       return;
     }
 
@@ -415,13 +461,82 @@ class PlayerNotifier extends Notifier<PlayerState> {
         sleepTimerEndTime: endTime,
         stopAtChapterEnd: false,
       );
-      _sleepTimer = Timer(Duration(minutes: minutes), () {
-        pause();
-        state = state.withoutSleepTimer();
-      });
+      _sleepMinutes = minutes;
+      _sleepEndedAt = null;
+      _armSleepTimer(endTime);
+      _watchShakes();
+      _recordEvent(PlaybackEventKind.sleepOn);
     } else {
       state = state.withoutSleepTimer();
+      _stopWatchingShakes();
     }
+  }
+
+  void _armSleepTimer(DateTime endTime) {
+    _cancelSleepTimer();
+    final left = endTime.difference(DateTime.now());
+    _sleepTimer = Timer(left.isNegative ? Duration.zero : left, () {
+      pause(reason: PlaybackEventKind.sleepEnded);
+      state = state.withoutSleepTimer();
+      _sleepEndedAt = DateTime.now();
+      _shakeGraceTimer?.cancel();
+      _shakeGraceTimer = Timer(_shakeGrace, _stopWatchingShakes);
+    });
+  }
+
+  /// Turns the shake sensor on for as long as a timed sleep timer runs.
+  void _watchShakes() {
+    _shakeGraceTimer?.cancel();
+    if (_shakeSub != null || !ref.read(settingsProvider).shakeToReset) return;
+    _shakeSub = _bridge.shakes().listen(
+      (_) => _onShake(),
+      onError: (Object e) {
+        debugPrint('Shake detection unavailable: $e');
+        _stopWatchingShakes();
+      },
+    );
+  }
+
+  void _stopWatchingShakes() {
+    _shakeGraceTimer?.cancel();
+    _shakeGraceTimer = null;
+    _shakeSub?.cancel();
+    _shakeSub = null;
+  }
+
+  /// A shake starts the sleep timer over. Shortly after the timer has
+  /// stopped the narration, it also brings the narration back.
+  void _onShake() {
+    if (_disposed || _sleepMinutes <= 0) return;
+    if (!ref.read(settingsProvider).shakeToReset) return;
+
+    final stopped = state.sleepTimerEndTime == null;
+    if (stopped) {
+      final endedAt = _sleepEndedAt;
+      if (endedAt == null || DateTime.now().difference(endedAt) > _shakeGrace) {
+        return;
+      }
+    }
+
+    _shakeGraceTimer?.cancel();
+    _sleepEndedAt = null;
+    final endTime = DateTime.now().add(Duration(minutes: _sleepMinutes));
+    state = state.copyWith(sleepTimerEndTime: endTime, stopAtChapterEnd: false);
+    _armSleepTimer(endTime);
+    _recordEvent(PlaybackEventKind.shook);
+    if (stopped && !state.isPlaying) unawaited(resume());
+  }
+
+  /// Adds [minutes] to a running timer, or starts one if none is set.
+  void extendSleepTimer(int minutes) {
+    final end = state.sleepTimerEndTime;
+    if (end == null) {
+      setSleepTimer(minutes);
+      return;
+    }
+    final next = end.add(Duration(minutes: minutes));
+    state = state.copyWith(sleepTimerEndTime: next);
+    _armSleepTimer(next);
   }
 
   /// Keeps reading to the end of this chapter and stops there. A clock-based
@@ -429,7 +544,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// should not do to a story.
   void sleepAtChapterEnd() {
     _cancelSleepTimer();
+    _stopWatchingShakes();
     state = state.withoutSleepTimer().copyWith(stopAtChapterEnd: true);
+    _recordEvent(PlaybackEventKind.sleepOn);
   }
 
   void _cancelSleepTimer() {
@@ -837,6 +954,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (state.stopAtChapterEnd) {
       state = state.copyWith(stopAtChapterEnd: false);
       await _stopPlayback();
+      _recordEvent(PlaybackEventKind.sleepEnded);
       return;
     }
 
@@ -852,6 +970,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       );
     } else {
       await _stopPlayback();
+      _recordEvent(PlaybackEventKind.finished);
     }
   }
 
@@ -873,7 +992,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (book == null) return;
 
     if (chapter.index + 1 < book.chapters.length) {
-      await playChapter(book.chapters[chapter.index + 1], forceRestart: true);
+      _rememberJumpOrigin();
+      await playChapter(
+        book.chapters[chapter.index + 1],
+        forceRestart: true,
+        autoPlay: state.isPlaying,
+      );
     }
   }
 
@@ -884,7 +1008,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (book == null) return;
 
     if (chapter.index - 1 >= 0) {
-      await playChapter(book.chapters[chapter.index - 1], forceRestart: true);
+      _rememberJumpOrigin();
+      await playChapter(
+        book.chapters[chapter.index - 1],
+        forceRestart: true,
+        autoPlay: state.isPlaying,
+      );
     }
   }
 
@@ -902,6 +1031,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }) async {
     await _initialSettings;
     if (_disposed) return;
+    final wasPlaying = state.isPlaying;
 
     if (!forceRestart &&
         state.currentChapter?.id == chapter.id &&
@@ -965,6 +1095,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _stopTimer();
     }
     _updateAudioServiceState(autoPlay);
+    if (autoPlay && !wasPlaying) _recordEvent(PlaybackEventKind.play);
 
     // Opening a saved position without playing it changes nothing worth
     // saving, and saving anyway would stamp it with the current time: the
@@ -987,6 +1118,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// Jumps to a character offset inside the chapter already loaded, or opens
   /// [chapter] there. Used by search results and bookmarks.
   Future<void> jumpTo(Chapter chapter, int charOffset, {bool play = false}) async {
+    _rememberJumpOrigin();
     if (state.currentChapter?.id != chapter.id) {
       await playChapter(
         chapter,
@@ -1156,7 +1288,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
 
   /// Stops narration. [releaseFocus] is false only when pausing for an
   /// interruption, where the audio focus request has to stay registered.
-  Future<void> pause({bool releaseFocus = true}) async {
+  ///
+  /// [reason] is what the listening history records the stop as.
+  Future<void> pause({
+    bool releaseFocus = true,
+    PlaybackEventKind reason = PlaybackEventKind.pause,
+  }) async {
     final wasPlaying = state.isPlaying;
     ++_utterance;
     await _flushEngine();
@@ -1173,6 +1310,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
 
     await _savePosition();
     _refreshLibraryProgress();
+    if (wasPlaying) _recordEvent(reason);
   }
 
   Future<void> resume() async {
@@ -1207,10 +1345,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
       );
     }
 
+    final wasPlaying = state.isPlaying;
     state = state.copyWith(isPlaying: true, currentChunkIndex: index);
     _startTimer();
     await _setSessionActive(true);
     _updateAudioServiceState(true);
+    if (!wasPlaying) _recordEvent(PlaybackEventKind.play);
     await _speakCurrentChunk();
   }
 
@@ -1232,6 +1372,108 @@ class PlayerNotifier extends Notifier<PlayerState> {
       state.currentChunkIndex,
       ref.read(settingsProvider).skipWords,
     ));
+  }
+
+  /// Moves to a point in the chapter, 0.0 to 1.0, from the seek bar.
+  Future<void> seekToFraction(double fraction) async {
+    final chapter = state.currentChapter;
+    if (chapter == null || state.currentChunks.isEmpty) return;
+    _rememberJumpOrigin();
+    final offset =
+        (fraction.clamp(0.0, 1.0) * chapter.textContent.length).round();
+    await _seekToChunk(chunkIndexForOffset(state.currentChunks, offset));
+  }
+
+  /// Opens [chapter] from its start, keeping playback running if it was.
+  Future<void> openChapter(Chapter chapter) async {
+    if (state.currentChapter?.id == chapter.id) return;
+    _rememberJumpOrigin();
+    await playChapter(
+      chapter,
+      forceRestart: true,
+      autoPlay: state.isPlaying,
+    );
+  }
+
+  /// Notes where the listener is before a seek or jump, so the "Back to"
+  /// chip can return them there.
+  void _rememberJumpOrigin() {
+    final chapter = state.currentChapter;
+    if (chapter == null || state.currentChunks.isEmpty) return;
+
+    _jumpBackTimer?.cancel();
+    _jumpBackTimer = Timer(_jumpBackWindow, () {
+      if (!_disposed) state = state.copyWith(clearJumpBack: true);
+    });
+    state = state.copyWith(
+      jumpBack: JumpBack(
+        chapterId: chapter.id,
+        chapterIndex: chapter.index,
+        charOffset: _currentOffset,
+        position: _positionInChapter,
+      ),
+    );
+  }
+
+  /// Returns to where the listener was before the last seek or jump.
+  Future<void> undoJump() async {
+    final back = state.jumpBack;
+    if (back == null) return;
+    _jumpBackTimer?.cancel();
+    state = state.copyWith(clearJumpBack: true);
+
+    final current = state.currentChapter;
+    if (current?.id == back.chapterId) {
+      await _seekToChunk(
+        chunkIndexForOffset(state.currentChunks, back.charOffset),
+      );
+      return;
+    }
+
+    final book = current == null ? null : _bookFor(current);
+    if (book == null) return;
+    for (final chapter in book.chapters) {
+      if (chapter.id == back.chapterId) {
+        await playChapter(
+          chapter,
+          startingCharOffset: back.charOffset,
+          forceRestart: true,
+          autoPlay: state.isPlaying,
+        );
+        return;
+      }
+    }
+  }
+
+  /// Narration pace at speed 1.0 for the book being read, as the player
+  /// estimates it. Exposed so the screen's times match the lock screen's.
+  double get wordsPerMinute => _wordsPerMinute;
+
+  // ------------------------------------------------------------------ history
+
+  /// Files an entry in the book's listening history. Best-effort: a failed
+  /// write loses one line of history and must not interrupt playback.
+  void _recordEvent(PlaybackEventKind kind) {
+    final chapter = state.currentChapter;
+    if (chapter == null || _disposed) return;
+
+    final event = PlaybackEvent(
+      bookId: chapter.bookId,
+      chapterId: chapter.id,
+      charOffset: _currentOffset,
+      kind: kind,
+      createdAt: DateTime.now(),
+    );
+    unawaited(_writeEvent(event));
+  }
+
+  Future<void> _writeEvent(PlaybackEvent event) async {
+    try {
+      await ref.read(databaseServiceProvider).addPlaybackEvent(event);
+      if (!_disposed) ref.invalidate(playbackEventsProvider(event.bookId));
+    } catch (e) {
+      debugPrint('Could not record playback event: $e');
+    }
   }
 
   Future<void> _seekToChunk(int newIndex) async {

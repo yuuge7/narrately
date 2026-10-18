@@ -64,6 +64,31 @@ BookProgress progressFor(Book book, Map<String, dynamic>? playback) {
   return BookProgress(fraction: fraction, updatedAt: updatedAt);
 }
 
+/// How far through [book] a character offset in [chapter] is, 0.0 to 1.0,
+/// weighted by word count the same way as [progressFor].
+double fractionOfBook(Book book, String chapterId, int charOffset) {
+  var totalWords = 0;
+  var wordsBefore = 0;
+  var found = false;
+  var within = 0.0;
+
+  for (final chapter in book.chapters) {
+    if (chapter.id == chapterId) {
+      found = true;
+      if (chapter.textContent.isNotEmpty) {
+        within = (charOffset / chapter.textContent.length).clamp(0.0, 1.0) *
+            chapter.wordCount;
+      }
+    } else if (!found) {
+      wordsBefore += chapter.wordCount;
+    }
+    totalWords += chapter.wordCount;
+  }
+
+  if (!found || totalWords <= 0) return 0;
+  return ((wordsBefore + within) / totalWords).clamp(0.0, 1.0);
+}
+
 Map<String, BookProgress> progressForAll(
   List<Book> books,
   Map<String, Map<String, dynamic>> playbackStates,

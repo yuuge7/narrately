@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wallpaper colours, so the widget sits with the rest of the home screen. -->
+    <color name="widget_background">@android:color/system_accent1_100</color>
+    <color name="widget_on_background">@android:color/system_accent1_900</color>
+    <color name="widget_on_background_variant">@android:color/system_accent1_700</color>
+    <color name="widget_accent">@android:color/system_accent1_600</color>
+    <color name="widget_on_accent">@android:color/system_accent1_0</color>
+    <color name="widget_accent_container">@android:color/system_accent1_200</color>
+    <color name="widget_on_accent_container">@android:color/system_accent1_900</color>
+    <color name="widget_track">@android:color/system_accent1_300</color>
+</resources>

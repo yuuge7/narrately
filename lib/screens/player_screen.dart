@@ -1,119 +1,377 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
+
+import '../providers/appearance_provider.dart';
 import '../providers/player_provider.dart';
 import '../providers/stats_provider.dart';
 import '../providers/epub_providers.dart';
-import '../providers/bookmark_provider.dart';
 import '../providers/settings_provider.dart';
 import '../models/book.dart';
 import '../models/chapter.dart';
 import '../services/listening_estimate.dart';
+import '../services/reading_progress.dart';
+import '../services/time_labels.dart';
 import '../services/voice_matcher.dart';
+import '../theme/app_theme.dart';
+import '../widgets/cover_art.dart';
+import '../widgets/book_theme.dart';
+import '../widgets/expressive.dart';
+import '../widgets/listening_settings.dart';
+import '../widgets/player_sheets.dart';
+import 'book_detail_screen.dart';
 import 'book_search_screen.dart';
+import 'bookmarks_screen.dart';
 import 'pronunciation_screen.dart';
 
-enum _PlayerMenu { search, pronunciation }
+enum _PlayerMenu { search, bookmarks, pronunciation, details }
 
-class PlayerScreen extends ConsumerStatefulWidget {
+/// Now playing. The cover, tinted throughout with the cover's own colours,
+/// or the text being read when read-along is on.
+class PlayerScreen extends ConsumerWidget {
   const PlayerScreen({super.key});
 
   @override
-  ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
+  Widget build(BuildContext context, WidgetRef ref) {
+    final chapter = ref.watch(playerProvider.select((s) => s.currentChapter));
+    // The theme wraps the whole screen, so dialogs opened from it are built
+    // from a context that already carries the cover's colours.
+    return BookTheme(book: _bookFor(ref, chapter), child: const _PlayerView());
+  }
 }
 
-class _PlayerScreenState extends ConsumerState<PlayerScreen> {
-  final ItemScrollController _itemScrollController = ItemScrollController();
-  final ItemPositionsListener _itemPositionsListener = ItemPositionsListener.create();
-  
+Book? _bookFor(WidgetRef ref, Chapter? chapter) {
+  if (chapter == null) return null;
+  for (final book in ref.watch(libraryProvider.select((s) => s.books))) {
+    if (book.id == chapter.bookId) return book;
+  }
+  return null;
+}
+
+class _PlayerView extends ConsumerStatefulWidget {
+  const _PlayerView();
+
+  @override
+  ConsumerState<_PlayerView> createState() => _PlayerViewState();
+}
+
+class _PlayerViewState extends ConsumerState<_PlayerView> {
   @override
   Widget build(BuildContext context) {
-    final playerState = ref.watch(playerProvider);
-    final notifier = ref.read(playerProvider.notifier);
-    final chapter = playerState.currentChapter;
-    final fontSize = ref.watch(statsProvider).stats?.preferredFontSize ?? 18.0;
-    final skipWords = ref.watch(settingsProvider.select((s) => s.skipWords));
+    final chapter = ref.watch(playerProvider.select((s) => s.currentChapter));
+    final book = _bookFor(ref, chapter);
+    final readAlong = ref.watch(appearanceProvider.select((a) => a.readAlong));
 
     ref.listen(statsProvider, (previous, next) {
       if (previous?.stats?.goalReachedToday == false &&
           next.stats?.goalReachedToday == true) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('🎉 Congratulations! You reached your daily listening goal!'),
-            behavior: SnackBarBehavior.floating,
-          ),
+          const SnackBar(content: Text('Daily goal reached. Nice listening.')),
         );
       }
     });
-    
-    ref.listen<PlayerState>(playerProvider, (previous, next) {
-      if (previous?.currentChunkIndex != next.currentChunkIndex &&
-          next.currentChunks.isNotEmpty &&
-          next.currentChunkIndex < next.currentChunks.length) {
-        if (_itemScrollController.isAttached) {
-          _itemScrollController.scrollTo(
-            index: next.currentChunkIndex,
-            duration: const Duration(milliseconds: 300),
-            curve: Curves.easeInOut,
-          );
-        }
-      }
-    });
 
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(
-        title: Text(chapter?.title ?? 'Now Playing'),
-        leading: IconButton(
-          icon: const Icon(Icons.expand_more),
-          tooltip: 'Minimize',
-          onPressed: () => Navigator.of(context).pop(),
+      backgroundColor: scheme.surface,
+      body: DecoratedBox(
+        decoration: BoxDecoration(gradient: playerBackground(scheme)),
+        child: SafeArea(
+          child: chapter == null || book == null
+              ? _NothingPlaying(onClose: () => Navigator.of(context).pop())
+              : _PlayerBody(
+                  book: book,
+                  chapter: chapter,
+                  readAlong: readAlong,
+                  onMenu: (item) => _onMenu(item, book, chapter),
+                ),
         ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.bookmark_add_outlined),
-            tooltip: 'Add Bookmark',
-            onPressed: chapter == null || playerState.currentChunks.isEmpty
-                ? null
-                : () => _showAddBookmarkDialog(context, ref, playerState),
+      ),
+    );
+  }
+
+  void _onMenu(_PlayerMenu item, Book book, Chapter chapter) {
+    switch (item) {
+      case _PlayerMenu.search:
+        Navigator.of(
+          context,
+        ).push(MaterialPageRoute(builder: (_) => BookSearchScreen(book: book)));
+      case _PlayerMenu.bookmarks:
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => BookmarksScreen(book: book, fromPlayer: true),
           ),
-          IconButton(
-            icon: Icon(
-              Icons.timer,
-              color: playerState.hasSleepTimer ? Colors.orange : null,
+        );
+      case _PlayerMenu.pronunciation:
+        _fixPronunciation(book);
+      case _PlayerMenu.details:
+        Navigator.of(
+          context,
+        ).push(MaterialPageRoute(builder: (_) => BookDetailScreen(book: book)));
+    }
+  }
+
+  /// Opens the pronunciation editor on the word being spoken, which is nearly
+  /// always the one the listener just heard go wrong.
+  Future<void> _fixPronunciation(Book book) async {
+    final state = ref.read(playerProvider);
+    String? word;
+    final spoken = ref.read(spokenWordProvider);
+    if (spoken != null &&
+        spoken.chunkIndex < state.currentChunks.length &&
+        spoken.chunkIndex == state.currentChunkIndex) {
+      final text = state.currentChunks[spoken.chunkIndex].text;
+      if (spoken.start >= 0 &&
+          spoken.end <= text.length &&
+          spoken.start < spoken.end) {
+        word = text
+            .substring(spoken.start, spoken.end)
+            .replaceAll(
+              RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true),
+              '',
+            );
+      }
+    }
+
+    await ref.read(playerProvider.notifier).pause();
+    if (!mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => PronunciationDialog(
+        initialPattern: word == null || word.isEmpty ? null : word,
+        initialLanguage: primaryLanguageCode(book.language),
+      ),
+    );
+  }
+}
+
+class _NothingPlaying extends StatelessWidget {
+  final VoidCallback onClose;
+
+  const _NothingPlaying({required this.onClose});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: IconButton.filledTonal(
+              icon: const Icon(Icons.expand_more_rounded),
+              tooltip: 'Close player',
+              onPressed: onClose,
             ),
-            tooltip: 'Sleep Timer',
-            onPressed: () => _showSleepTimerDialog(context, notifier, playerState),
           ),
+        ),
+        const Expanded(child: Center(child: CircularProgressIndicator())),
+      ],
+    );
+  }
+}
+
+class _PlayerBody extends ConsumerWidget {
+  final Book book;
+  final Chapter chapter;
+  final bool readAlong;
+  final ValueChanged<_PlayerMenu> onMenu;
+
+  const _PlayerBody({
+    required this.book,
+    required this.chapter,
+    required this.readAlong,
+    required this.onMenu,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final state = ref.watch(playerProvider);
+    final notifier = ref.read(playerProvider.notifier);
+
+    final chunks = state.currentChunks;
+    final offset = chunks.isEmpty
+        ? 0
+        : chunks[state.currentChunkIndex.clamp(0, chunks.length - 1)].start;
+    final pace = notifier.wordsPerMinute;
+    final bookFraction = fractionOfBook(book, chapter.id, offset);
+    final bookLeft = durationForWords(
+      remainingWordsInBook(book, chapter, offset),
+      wordsPerMinute: pace,
+      speed: state.playbackSpeed,
+    );
+
+    return Column(
+      children: [
+        _TopBar(
+          onClose: () => Navigator.of(context).pop(),
+          onChapters: () => showChapterSheet(context, book),
+          onMenu: onMenu,
+        ),
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 300),
+            child: readAlong
+                ? const _ReadAlong(key: ValueKey('text'))
+                : Padding(
+                    key: const ValueKey('cover'),
+                    padding: const EdgeInsets.fromLTRB(40, 8, 40, 16),
+                    child: Center(
+                      child: AspectRatio(
+                        aspectRatio: 1,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(32),
+                            boxShadow: [
+                              BoxShadow(
+                                color: scheme.shadow.withValues(alpha: 0.18),
+                                blurRadius: 32,
+                                offset: const Offset(0, 12),
+                              ),
+                            ],
+                          ),
+                          child: CoverArt(book: book, radius: 32),
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                book.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.headlineSmall?.copyWith(height: 1.15),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                book.author,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontFamily: serifFamily,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              BookProgressBar(
+                fraction: bookFraction,
+                weights: [for (final c in book.chapters) c.wordCount],
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Text(
+                    '${(bookFraction * 100).floor()}% of book',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: scheme.primary,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${formatDuration(bookLeft)} left',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: _ChapterRow(
+            book: book,
+            chapter: chapter,
+            onPrevious: chapter.index > 0
+                ? notifier.skipToPreviousChapter
+                : null,
+            onNext: chapter.index < book.chapters.length - 1
+                ? notifier.skipToNextChapter
+                : null,
+            onChapters: () => showChapterSheet(context, book),
+          ),
+        ),
+        const SizedBox(height: 4),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 12),
+          child: _ChapterSeek(),
+        ),
+        const SizedBox(height: 4),
+        const _Transport(),
+        const SizedBox(height: 16),
+        _Toolbar(book: book, readAlong: readAlong),
+        const SizedBox(height: 16),
+      ],
+    );
+  }
+}
+
+class _TopBar extends StatelessWidget {
+  final VoidCallback onClose;
+  final VoidCallback onChapters;
+  final ValueChanged<_PlayerMenu> onMenu;
+
+  const _TopBar({
+    required this.onClose,
+    required this.onChapters,
+    required this.onMenu,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final tonal = IconButton.styleFrom(
+      backgroundColor: scheme.surface.withValues(alpha: 0.5),
+      foregroundColor: scheme.onSurface,
+    );
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Row(
+        children: [
           IconButton(
-            icon: const Icon(Icons.settings_voice),
-            tooltip: 'Voice Settings',
-            onPressed: () => _showSettingsSheet(context, ref, playerState, notifier),
+            style: tonal,
+            icon: const Icon(Icons.keyboard_arrow_down_rounded),
+            tooltip: 'Close player',
+            onPressed: onClose,
           ),
-          Builder(
-            builder: (context) => IconButton(
-              icon: const Icon(Icons.format_list_bulleted),
-              tooltip: 'Chapters',
-              onPressed: () => Scaffold.of(context).openEndDrawer(),
-            ),
+          const Spacer(),
+          IconButton(
+            style: tonal,
+            icon: const Icon(Icons.toc_rounded),
+            tooltip: 'Chapters',
+            onPressed: onChapters,
           ),
+          const SizedBox(width: 8),
           PopupMenuButton<_PlayerMenu>(
+            style: tonal,
             tooltip: 'More',
-            enabled: chapter != null,
-            onSelected: (item) {
-              if (chapter == null) return;
-              switch (item) {
-                case _PlayerMenu.search:
-                  _openSearch(context, ref, chapter);
-                case _PlayerMenu.pronunciation:
-                  _fixPronunciation(context, ref, playerState);
-              }
-            },
+            icon: const Icon(Icons.more_vert_rounded),
+            onSelected: onMenu,
             itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: _PlayerMenu.bookmarks,
+                child: ListTile(
+                  leading: Icon(Icons.bookmarks_outlined),
+                  title: Text('Bookmarks and history'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
               PopupMenuItem(
                 value: _PlayerMenu.search,
                 child: ListTile(
-                  leading: Icon(Icons.search),
+                  leading: Icon(Icons.search_rounded),
                   title: Text('Search in book'),
                   contentPadding: EdgeInsets.zero,
                 ),
@@ -126,523 +384,546 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   contentPadding: EdgeInsets.zero,
                 ),
               ),
+              PopupMenuItem(
+                value: _PlayerMenu.details,
+                child: ListTile(
+                  leading: Icon(Icons.info_outline_rounded),
+                  title: Text('Book details'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
             ],
           ),
         ],
       ),
-      endDrawer: _buildChapterDrawer(context, ref, playerState),
-      body: chapter == null
-          ? const Center(child: Text('No chapter selected'))
-          : Column(
-              children: [
-                if (playerState.sleepTimerEndTime != null)
-                  _SleepTimerCountdown(endTime: playerState.sleepTimerEndTime!),
-                  
-                Expanded(
-                  child: playerState.currentChunks.isEmpty
-                      ? const Center(child: Text('Empty chapter'))
-                      : ScrollablePositionedList.builder(
-                          itemCount: playerState.currentChunks.length,
-                          itemBuilder: (context, index) {
-                            final isActive = index == playerState.currentChunkIndex;
-                            final text = playerState.currentChunks[index].text;
-                            final style = Theme.of(context).textTheme.bodyLarge?.copyWith(
-                                  fontSize: fontSize,
-                                  height: 1.6,
-                                  color: isActive
-                                      ? Theme.of(context).colorScheme.onSurface
-                                      : Theme.of(context).colorScheme.onSurface.withAlpha(150),
-                                  fontWeight: isActive ? FontWeight.w500 : FontWeight.normal,
-                                );
-
-                            return Container(
-                              color: isActive
-                                ? Theme.of(context).colorScheme.primaryContainer.withAlpha(100)
-                                : Colors.transparent,
-                              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-                              // Only the sentence being read watches the word
-                              // position, so a word change does not rebuild
-                              // every other line in the chapter.
-                              child: isActive
-                                  ? _ActiveChunkText(
-                                      text: text,
-                                      chunkIndex: index,
-                                      style: style,
-                                    )
-                                  : Text(text, style: style),
-                            );
-                          },
-                          itemScrollController: _itemScrollController,
-                          itemPositionsListener: _itemPositionsListener,
-                        ),
-                ),
-                Container(
-                  color: Theme.of(context).colorScheme.surfaceContainerHighest.withAlpha(100),
-                  padding: const EdgeInsets.symmetric(vertical: 24.0, horizontal: 16.0),
-                  child: Column(
-                    children: [
-                      if (playerState.currentChunks.isNotEmpty)
-                        LinearProgressIndicator(
-                          value: (playerState.currentChunkIndex + 1) /
-                              playerState.currentChunks.length,
-                        ),
-                      const SizedBox(height: 8),
-                      _TimeLeft(state: playerState),
-                      const SizedBox(height: 8),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        children: [
-                          IconButton(
-                            icon: const Icon(Icons.skip_previous),
-                            iconSize: 36,
-                            onPressed: () => notifier.skipToPreviousChapter(),
-                            tooltip: 'Previous Chapter',
-                          ),
-                          IconButton(
-                            icon: Icon(_rewindIcon(skipWords)),
-                            iconSize: 42,
-                            onPressed: () => notifier.rewind(),
-                            tooltip: 'Rewind',
-                          ),
-                          FloatingActionButton.large(
-                            onPressed: () {
-                              if (playerState.isPlaying) {
-                                notifier.pause();
-                              } else {
-                                notifier.resume();
-                              }
-                            },
-                            child: Icon(
-                              playerState.isPlaying ? Icons.pause : Icons.play_arrow,
-                              size: 48,
-                            ),
-                          ),
-                          IconButton(
-                            icon: Icon(_forwardIcon(skipWords)),
-                            iconSize: 42,
-                            onPressed: () => notifier.fastForward(),
-                            tooltip: 'Fast Forward',
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.skip_next),
-                            iconSize: 36,
-                            onPressed: () => notifier.skipToNextChapter(),
-                            tooltip: 'Next Chapter',
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-    );
-  }
-
-  Book? _bookFor(WidgetRef ref, Chapter chapter) {
-    for (final book in ref.read(libraryProvider).books) {
-      if (book.id == chapter.bookId) return book;
-    }
-    return null;
-  }
-
-  /// The numbered icons only exist for ten and thirty seconds, so the other
-  /// skip sizes get the plain arrows rather than a number that would be wrong.
-  static IconData _rewindIcon(int skipWords) {
-    switch (skipWords) {
-      case 25:
-        return Icons.replay_10;
-      case 75:
-        return Icons.replay_30;
-      default:
-        return Icons.fast_rewind_rounded;
-    }
-  }
-
-  static IconData _forwardIcon(int skipWords) {
-    switch (skipWords) {
-      case 25:
-        return Icons.forward_10;
-      case 75:
-        return Icons.forward_30;
-      default:
-        return Icons.fast_forward_rounded;
-    }
-  }
-
-  void _openSearch(BuildContext context, WidgetRef ref, Chapter chapter) {
-    final book = _bookFor(ref, chapter);
-    if (book == null) return;
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => BookSearchScreen(book: book)),
-    );
-  }
-
-  /// Opens the pronunciation editor on the word being spoken, which is nearly
-  /// always the one the listener just heard go wrong.
-  Future<void> _fixPronunciation(
-    BuildContext context,
-    WidgetRef ref,
-    PlayerState state,
-  ) async {
-    final chapter = state.currentChapter;
-    if (chapter == null) return;
-
-    String? word;
-    final spoken = ref.read(spokenWordProvider);
-    if (spoken != null &&
-        spoken.chunkIndex < state.currentChunks.length &&
-        spoken.chunkIndex == state.currentChunkIndex) {
-      final text = state.currentChunks[spoken.chunkIndex].text;
-      if (spoken.start >= 0 && spoken.end <= text.length && spoken.start < spoken.end) {
-        word = text
-            .substring(spoken.start, spoken.end)
-            .replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '');
-      }
-    }
-
-    await ref.read(playerProvider.notifier).pause();
-    if (!context.mounted) return;
-
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => PronunciationDialog(
-        initialPattern: word == null || word.isEmpty ? null : word,
-        initialLanguage: primaryLanguageCode(_bookFor(ref, chapter)?.language),
-      ),
-    );
-  }
-
-  Future<void> _showAddBookmarkDialog(
-    BuildContext context,
-    WidgetRef ref,
-    PlayerState state,
-  ) async {
-    final chapter = state.currentChapter;
-    if (chapter == null) return;
-
-    final note = await showDialog<String>(
-      context: context,
-      builder: (ctx) => _AddBookmarkDialog(
-        subtitle: '${chapter.title} • part ${state.currentChunkIndex + 1}',
-      ),
-    );
-
-    if (note == null) return;
-
-    final chunks = state.currentChunks;
-    final offset = chunks.isEmpty
-        ? 0
-        : chunks[state.currentChunkIndex.clamp(0, chunks.length - 1)].start;
-
-    await ref.read(bookmarkNotifierProvider.notifier).addBookmark(
-          chapter.bookId,
-          chapter.id,
-          state.currentChunkIndex,
-          offset,
-          note.trim(),
-        );
-
-    if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Bookmark saved'),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
-  Widget _buildChapterDrawer(BuildContext context, WidgetRef ref, PlayerState state) {
-    final current = state.currentChapter;
-    if (current == null) return const Drawer();
-
-    final book = _bookFor(ref, current);
-    if (book == null) {
-      return const Drawer(
-        child: Center(child: Text('Book no longer available')),
-      );
-    }
-
-    return Drawer(
-      child: Column(
-        children: [
-          DrawerHeader(
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            ),
-            child: Center(
-              child: Text(
-                book.title,
-                style: Theme.of(context).textTheme.titleMedium,
-                textAlign: TextAlign.center,
-              ),
-            ),
-          ),
-          Expanded(
-            child: ListView.builder(
-              itemCount: book.chapters.length,
-              itemBuilder: (context, index) {
-                final c = book.chapters[index];
-                final isCurrent = c.id == current.id;
-                
-                return ListTile(
-                  title: Text(
-                    c.title,
-                    style: TextStyle(fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal),
-                  ),
-                  selected: isCurrent,
-                  onTap: () {
-                    Navigator.of(context).pop();
-                    ref
-                        .read(playerProvider.notifier)
-                        .playChapter(c, forceRestart: !isCurrent);
-                  },
-                );
-              },
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-  
-  void _showSleepTimerDialog(BuildContext context, PlayerNotifier notifier, PlayerState state) {
-    showModalBottomSheet(
-      context: context,
-      builder: (context) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const ListTile(
-                title: Text('Sleep Timer', style: TextStyle(fontWeight: FontWeight.bold)),
-              ),
-              ListTile(
-                title: const Text('Off'),
-                trailing: !state.hasSleepTimer ? const Icon(Icons.check) : null,
-                onTap: () {
-                  notifier.setSleepTimer(0);
-                  Navigator.pop(context);
-                },
-              ),
-              ListTile(
-                title: const Text('End of chapter'),
-                subtitle: const Text('Finishes the chapter, then stops'),
-                trailing: state.stopAtChapterEnd ? const Icon(Icons.check) : null,
-                onTap: () {
-                  notifier.sleepAtChapterEnd();
-                  Navigator.pop(context);
-                },
-              ),
-              ListTile(
-                title: const Text('15 Minutes'),
-                onTap: () {
-                  notifier.setSleepTimer(15);
-                  Navigator.pop(context);
-                },
-              ),
-              ListTile(
-                title: const Text('30 Minutes'),
-                onTap: () {
-                  notifier.setSleepTimer(30);
-                  Navigator.pop(context);
-                },
-              ),
-              ListTile(
-                title: const Text('60 Minutes'),
-                onTap: () {
-                  notifier.setSleepTimer(60);
-                  Navigator.pop(context);
-                },
-              ),
-            ],
-          ),
-        );
-      }
-    );
-  }
-
-  void _showSettingsSheet(BuildContext context, WidgetRef ref, PlayerState state, PlayerNotifier notifier) async {
-    final tts = ref.read(ttsServiceProvider);
-    final voices = await tts.getVoices();
-    
-    if (!context.mounted) return;
-    
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      builder: (context) {
-        return _VoiceSettingsSheet(
-          voices: voices,
-          state: state,
-          notifier: notifier,
-        );
-      }
     );
   }
 }
 
-class _VoiceSettingsSheet extends StatefulWidget {
-  final List<Map<String, String>> voices;
-  final PlayerState state;
-  final PlayerNotifier notifier;
+/// Previous chapter, the chapter's name (which opens the chapter list), and
+/// next chapter.
+class _ChapterRow extends StatelessWidget {
+  final Book book;
+  final Chapter chapter;
+  final VoidCallback? onPrevious;
+  final VoidCallback? onNext;
+  final VoidCallback onChapters;
 
-  const _VoiceSettingsSheet({
-    required this.voices,
-    required this.state,
-    required this.notifier,
+  const _ChapterRow({
+    required this.book,
+    required this.chapter,
+    required this.onPrevious,
+    required this.onNext,
+    required this.onChapters,
   });
 
   @override
-  State<_VoiceSettingsSheet> createState() => _VoiceSettingsSheetState();
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final tones = _PlayerTones(scheme);
+    final round = IconButton.styleFrom(
+      backgroundColor: tones.button,
+      foregroundColor: tones.onButton,
+      disabledBackgroundColor: tones.button.withValues(alpha: 0.4),
+      fixedSize: const Size(56, 56),
+    );
+
+    return Row(
+      children: [
+        IconButton(
+          style: round,
+          icon: const Icon(Icons.skip_previous_rounded),
+          tooltip: 'Previous chapter',
+          onPressed: onPrevious,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Material(
+            color: tones.pill,
+            borderRadius: BorderRadius.circular(28),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: onChapters,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Chapter ${chapter.index + 1} of ${book.chapters.length}',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: scheme.primary,
+                            ),
+                          ),
+                          Text(
+                            chapter.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontFamily: serifFamily,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Icon(
+                      Icons.expand_more_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        IconButton(
+          style: round,
+          icon: const Icon(Icons.skip_next_rounded),
+          tooltip: 'Next chapter',
+          onPressed: onNext,
+        ),
+      ],
+    );
+  }
 }
 
-class _VoiceSettingsSheetState extends State<_VoiceSettingsSheet> {
-  late double _speed;
-  late double _pitch;
-  String? _selectedVoiceIdentifier;
+/// Seek bar and clock for the chapter. Follows the spoken word when the
+/// engine reports one, so the clock moves smoothly within a sentence.
+class _ChapterSeek extends ConsumerStatefulWidget {
+  const _ChapterSeek();
 
   @override
-  void initState() {
-    super.initState();
-    _speed = widget.state.playbackSpeed.clamp(0.5, 2.0);
-    _pitch = widget.state.playbackPitch.clamp(0.5, 2.0);
+  ConsumerState<_ChapterSeek> createState() => _ChapterSeekState();
+}
 
-    if (widget.state.voiceName != null) {
-      final saved = '${widget.state.voiceName}|${widget.state.voiceLocale}';
-      // DropdownButton asserts if its value is not one of its items, which is
-      // what happens when the saved voice is no longer installed.
-      final available =
-          widget.voices.map((v) => '${v['name']}|${v['locale']}').toSet();
-      if (available.contains(saved)) {
-        _selectedVoiceIdentifier = saved;
-      }
-    }
-  }
+class _ChapterSeekState extends ConsumerState<_ChapterSeek> {
+  double? _scrub;
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.of(context).viewInsets.bottom,
-        left: 16, right: 16, top: 24,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('Voice Settings', style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 16),
-          
-          Text('Speed: ${_speed.toStringAsFixed(2)}x'),
-          Slider(
-            value: _speed,
-            min: 0.5,
-            max: 2.0,
-            divisions: 6,
-            onChanged: (val) {
-              setState(() => _speed = val);
-            },
-            onChangeEnd: (val) => widget.notifier.setSpeed(val),
-          ),
-          
-          Text('Pitch: ${_pitch.toStringAsFixed(2)}'),
-          Slider(
-            value: _pitch,
-            min: 0.5,
-            max: 2.0,
-            divisions: 15,
-            onChanged: (val) {
-              setState(() => _pitch = val);
-            },
-            onChangeEnd: (val) => widget.notifier.setPitch(val),
-          ),
-          
-          const SizedBox(height: 16),
-          const Text('Select Voice:'),
-          if (widget.voices.isEmpty)
-            const Text('No voices available on this device.')
-          else
-            DropdownButton<String>(
-              isExpanded: true,
-              value: _selectedVoiceIdentifier,
-              hint: const Text('Default System Voice'),
-              items: widget.voices.map((v) {
-                final id = '${v['name']}|${v['locale']}';
-                return DropdownMenuItem(
-                  value: id,
-                  child: Text('${v['name']} (${v['locale']})'),
-                );
-              }).toList(),
-              onChanged: (val) {
-                if (val != null) {
-                  setState(() => _selectedVoiceIdentifier = val);
-                  final parts = val.split('|');
-                  widget.notifier.setVoice({'name': parts[0], 'locale': parts[1]});
-                }
-              },
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final state = ref.watch(playerProvider);
+    final word = ref.watch(spokenWordProvider);
+    final notifier = ref.read(playerProvider.notifier);
+    final chapter = state.currentChapter;
+    final chunks = state.currentChunks;
+
+    if (chapter == null || chunks.isEmpty || chapter.textContent.isEmpty) {
+      return const SizedBox(height: 72);
+    }
+
+    final index = state.currentChunkIndex.clamp(0, chunks.length - 1);
+    var offset = chunks[index].start;
+    if (word != null && word.chunkIndex == index) offset += word.start;
+    final playing = (offset / chapter.textContent.length).clamp(0.0, 1.0);
+    final fraction = _scrub ?? playing;
+
+    final total = durationForWords(
+      chapter.wordCount,
+      wordsPerMinute: notifier.wordsPerMinute,
+      speed: state.playbackSpeed,
+    );
+    final elapsed = total * fraction;
+    final left = total - elapsed;
+    final clock = theme.textTheme.labelLarge?.copyWith(
+      color: scheme.onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final back = state.jumpBack;
+
+    return Column(
+      children: [
+        WavySeekBar(
+          value: fraction,
+          playing: state.isPlaying && _scrub == null,
+          semanticValue: '${formatClock(elapsed)} of ${formatClock(total)}',
+          onChanged: (value) => setState(() => _scrub = value),
+          onChangeEnd: (value) {
+            setState(() => _scrub = null);
+            notifier.seekToFraction(value);
+          },
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: SizedBox(
+            height: 32,
+            child: Row(
+              children: [
+                Text(formatClock(elapsed), style: clock),
+                const SizedBox(width: 8),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 250),
+                  child: back == null
+                      ? const SizedBox.shrink()
+                      : ActionChip(
+                          key: ValueKey(back),
+                          avatar: const Icon(Icons.undo_rounded, size: 16),
+                          label: Text(
+                            back.chapterId == chapter.id
+                                ? 'Back to ${formatClock(back.position)}'
+                                : 'Back to ch. ${back.chapterIndex + 1}',
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          backgroundColor: scheme.tertiaryContainer,
+                          labelStyle: theme.textTheme.labelLarge?.copyWith(
+                            color: scheme.onTertiaryContainer,
+                          ),
+                          side: BorderSide.none,
+                          shape: const StadiumBorder(),
+                          onPressed: notifier.undoJump,
+                        ),
+                ),
+                const Spacer(),
+                Text('-${formatClock(left)}', style: clock),
+              ],
             ),
-          
-          const SizedBox(height: 32),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Rewind, play/pause and fast-forward.
+class _Transport extends ConsumerWidget {
+  const _Transport();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final scheme = Theme.of(context).colorScheme;
+    final playing = ref.watch(playerProvider.select((s) => s.isPlaying));
+    final hasText = ref.watch(
+      playerProvider.select((s) => s.currentChunks.isNotEmpty),
+    );
+    final notifier = ref.read(playerProvider.notifier);
+    final skip = skipSpokenLabel(
+      ref.watch(settingsProvider.select((s) => s.skipWords)),
+    );
+    final tones = _PlayerTones(scheme);
+    final side = IconButton.styleFrom(
+      backgroundColor: tones.button,
+      foregroundColor: tones.onButton,
+      fixedSize: const Size(76, 76),
+    );
+
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        IconButton(
+          style: side,
+          iconSize: 34,
+          icon: const Icon(Icons.replay_rounded),
+          tooltip: 'Back $skip',
+          onPressed: hasText ? notifier.rewind : null,
+        ),
+        const SizedBox(width: 20),
+        PlayPauseButton(
+          playing: playing,
+          size: 100,
+          onPressed: hasText
+              ? () => playing ? notifier.pause() : notifier.resume()
+              : null,
+        ),
+        const SizedBox(width: 20),
+        IconButton(
+          style: side,
+          iconSize: 34,
+          icon: Transform.flip(
+            flipX: true,
+            child: const Icon(Icons.replay_rounded),
+          ),
+          tooltip: 'Forward $skip',
+          onPressed: hasText ? notifier.fastForward : null,
+        ),
+      ],
+    );
+  }
+}
+
+/// The player's own tones, picked so each control stands off the tinted
+/// background in both themes: light buttons on a dark background, and in
+/// the light theme a pill paler than the background and a toolbar deeper.
+class _PlayerTones {
+  final Color button;
+  final Color onButton;
+  final Color pill;
+  final Color toolbar;
+
+  factory _PlayerTones(ColorScheme scheme) {
+    if (scheme.brightness == Brightness.dark) {
+      return _PlayerTones._(
+        button: scheme.primaryContainer,
+        onButton: scheme.onPrimaryContainer,
+        pill: Color.lerp(scheme.primaryContainer, scheme.surface, 0.45)!,
+        toolbar: scheme.primaryFixedDim,
+      );
+    }
+    return _PlayerTones._(
+      button: scheme.primaryFixedDim.withValues(alpha: 0.7),
+      onButton: scheme.onPrimaryFixed,
+      pill: scheme.surface.withValues(alpha: 0.6),
+      toolbar: Color.lerp(scheme.primaryFixedDim, scheme.primary, 0.2)!,
+    );
+  }
+
+  const _PlayerTones._({
+    required this.button,
+    required this.onButton,
+    required this.pill,
+    required this.toolbar,
+  });
+}
+
+/// Sleep timer, speed, bookmarks, voice and read-along, in one floating pill.
+class _Toolbar extends ConsumerWidget {
+  final Book book;
+  final bool readAlong;
+
+  const _Toolbar({required this.book, required this.readAlong});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final sleepEnd = ref.watch(
+      playerProvider.select((s) => s.sleepTimerEndTime),
+    );
+    final sleepAtEnd = ref.watch(
+      playerProvider.select((s) => s.stopAtChapterEnd),
+    );
+    final speed = ref.watch(playerProvider.select((s) => s.playbackSpeed));
+    final foreground = scheme.onPrimaryFixed;
+
+    Widget item({
+      required String tooltip,
+      required VoidCallback onPressed,
+      required Widget child,
+      bool active = false,
+    }) {
+      return Tooltip(
+        message: tooltip,
+        child: Semantics(
+          button: true,
+          label: tooltip,
+          child: Material(
+            color: active ? scheme.onPrimaryFixedVariant : Colors.transparent,
+            shape: const StadiumBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: onPressed,
+              child: Container(
+                height: 48,
+                constraints: const BoxConstraints(minWidth: 52),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                alignment: Alignment.center,
+                child: IconTheme(
+                  data: IconThemeData(
+                    color: active ? scheme.primaryFixed : foreground,
+                    size: 24,
+                  ),
+                  child: DefaultTextStyle.merge(
+                    style: theme.textTheme.labelLarge!.copyWith(
+                      color: active ? scheme.primaryFixed : foreground,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                    child: child,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final sleepActive = sleepEnd != null || sleepAtEnd;
+    final customSpeed = (speed - 1.0).abs() > 0.001;
+
+    return Container(
+      padding: const EdgeInsets.all(6),
+      decoration: ShapeDecoration(
+        color: _PlayerTones(scheme).toolbar,
+        shape: const StadiumBorder(),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          item(
+            tooltip: 'Sleep timer',
+            active: sleepActive,
+            onPressed: () => showSleepTimerSheet(context),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  sleepActive ? Icons.bedtime_rounded : Icons.bedtime_outlined,
+                ),
+                if (sleepEnd != null) ...[
+                  const SizedBox(width: 6),
+                  SleepCountdown(endTime: sleepEnd),
+                ] else if (sleepAtEnd) ...[
+                  const SizedBox(width: 6),
+                  const Text('Chapter'),
+                ],
+              ],
+            ),
+          ),
+          item(
+            tooltip: 'Narration speed',
+            active: customSpeed,
+            onPressed: () => showSpeedSheet(context),
+            child: customSpeed
+                ? Text('${_trim(speed)}×')
+                : const Icon(Icons.speed_rounded),
+          ),
+          item(
+            tooltip: 'Bookmarks',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => BookmarksScreen(book: book, fromPlayer: true),
+              ),
+            ),
+            child: const Icon(Icons.bookmarks_outlined),
+          ),
+          item(
+            tooltip: 'Voice',
+            onPressed: () => showVoiceSheet(context, ref),
+            child: const Icon(Icons.record_voice_over_outlined),
+          ),
+          item(
+            tooltip: readAlong ? 'Show cover' : 'Read along',
+            active: readAlong,
+            onPressed: () =>
+                ref.read(appearanceProvider.notifier).setReadAlong(!readAlong),
+            child: const Icon(Icons.article_outlined),
+          ),
         ],
       ),
     );
   }
+
+  static String _trim(double speed) {
+    final text = speed.toStringAsFixed(2);
+    return text.replaceFirst(RegExp(r'0$'), '');
+  }
 }
 
-/// How much listening is left in the chapter and in the book.
-///
-/// Worked out from the words remaining and the pace the engine has actually
-/// been reading at, so it follows the speed setting and settles down as more
-/// of the book is heard.
-class _TimeLeft extends ConsumerWidget {
-  final PlayerState state;
-
-  const _TimeLeft({required this.state});
+/// The chapter text, with the sentence being read picked out and followed.
+class _ReadAlong extends ConsumerStatefulWidget {
+  const _ReadAlong({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final chapter = state.currentChapter;
-    if (chapter == null || state.currentChunks.isEmpty) {
-      return const SizedBox.shrink();
+  ConsumerState<_ReadAlong> createState() => _ReadAlongState();
+}
+
+class _ReadAlongState extends ConsumerState<_ReadAlong> {
+  final ItemScrollController _scroll = ItemScrollController();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final state = ref.watch(playerProvider);
+    final fontSize = ref.watch(statsProvider).stats?.preferredFontSize ?? 18.0;
+
+    ref.listen<int>(playerProvider.select((s) => s.currentChunkIndex), (
+      previous,
+      next,
+    ) {
+      if (previous != next && _scroll.isAttached) {
+        _scroll.scrollTo(
+          index: next,
+          alignment: 0.3,
+          duration: const Duration(milliseconds: 400),
+          curve: Curves.easeInOutCubic,
+        );
+      }
+    });
+
+    if (state.currentChunks.isEmpty) {
+      return Center(
+        child: Text(
+          'This chapter has no text.',
+          style: theme.textTheme.bodyLarge,
+        ),
+      );
     }
 
-    Book? book;
-    for (final candidate in ref.watch(libraryProvider).books) {
-      if (candidate.id == chapter.bookId) book = candidate;
-    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(28),
+        child: ColoredBox(
+          color: scheme.surface.withValues(alpha: 0.55),
+          child: ShaderMask(
+            shaderCallback: (rect) => const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Colors.transparent,
+                Colors.black,
+                Colors.black,
+                Colors.transparent,
+              ],
+              stops: [0, 0.08, 0.92, 1],
+            ).createShader(rect),
+            blendMode: BlendMode.dstIn,
+            child: ScrollablePositionedList.builder(
+              itemScrollController: _scroll,
+              initialScrollIndex: state.currentChunkIndex.clamp(
+                0,
+                state.currentChunks.length - 1,
+              ),
+              initialAlignment: 0.3,
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              itemCount: state.currentChunks.length,
+              itemBuilder: (context, index) {
+                final active = index == state.currentChunkIndex;
+                final text = state.currentChunks[index].text;
+                final style = theme.textTheme.bodyLarge?.copyWith(
+                  fontSize: fontSize,
+                  fontFamily: serifFamily,
+                  height: 1.6,
+                  color: active
+                      ? scheme.onSurface
+                      : scheme.onSurface.withValues(alpha: 0.5),
+                );
 
-    final pace = wordsPerMinuteFor(
-      ref.watch(settingsProvider.select((s) => s.wordsPerMinute)),
-      primaryLanguageCode(book?.language),
-    );
-
-    final chunks = state.currentChunks;
-    final offset =
-        chunks[state.currentChunkIndex.clamp(0, chunks.length - 1)].start;
-
-    Duration timeFor(int words) => durationForWords(
-          words,
-          wordsPerMinute: pace,
-          speed: state.playbackSpeed,
-        );
-
-    final chapterLeft = timeFor(remainingWordsInChapter(chapter, offset));
-    final bookLeft = book == null
-        ? null
-        : timeFor(remainingWordsInBook(book, chapter, offset));
-
-    final style = Theme.of(context).textTheme.bodySmall?.copyWith(
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
-        );
-
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text('Chapter · ${formatDuration(chapterLeft)} left', style: style),
-        if (bookLeft != null)
-          Text('Book · ${formatDuration(bookLeft)} left', style: style),
-      ],
+                return GestureDetector(
+                  onTap: () {
+                    final chapter = state.currentChapter;
+                    if (chapter == null) return;
+                    ref
+                        .read(playerProvider.notifier)
+                        .jumpTo(chapter, state.currentChunks[index].start);
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 4,
+                    ),
+                    // Only the sentence being read watches the word position,
+                    // so a word change does not rebuild every other line.
+                    child: active
+                        ? _ActiveChunkText(
+                            text: text,
+                            chunkIndex: index,
+                            style: style,
+                          )
+                        : Text(text, style: style),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -666,8 +947,10 @@ class _ActiveChunkText extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final word = ref.watch(spokenWordProvider);
+    final scheme = Theme.of(context).colorScheme;
 
-    final inRange = word != null &&
+    final inRange =
+        word != null &&
         word.chunkIndex == chunkIndex &&
         word.start >= 0 &&
         word.end <= text.length &&
@@ -683,137 +966,13 @@ class _ActiveChunkText extends ConsumerWidget {
           TextSpan(
             text: text.substring(word.start, word.end),
             style: TextStyle(
-              color: Theme.of(context).colorScheme.primary,
-              fontWeight: FontWeight.w700,
+              color: scheme.onPrimaryContainer,
+              backgroundColor: scheme.primaryContainer,
             ),
           ),
           TextSpan(text: text.substring(word.end)),
         ],
       ),
-    );
-  }
-}
-
-class _SleepTimerCountdown extends StatefulWidget {
-  final DateTime endTime;
-  const _SleepTimerCountdown({required this.endTime});
-
-  @override
-  State<_SleepTimerCountdown> createState() => _SleepTimerCountdownState();
-}
-
-class _SleepTimerCountdownState extends State<_SleepTimerCountdown> {
-  Timer? _timer;
-  late Duration _remaining;
-
-  @override
-  void initState() {
-    super.initState();
-    _remaining = widget.endTime.difference(DateTime.now());
-    _timer = Timer.periodic(const Duration(seconds: 1), (t) => _updateRemaining());
-  }
-  
-  @override
-  void didUpdateWidget(covariant _SleepTimerCountdown oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.endTime != widget.endTime) {
-      _timer ??= Timer.periodic(
-        const Duration(seconds: 1),
-        (t) => _updateRemaining(),
-      );
-      _updateRemaining();
-    }
-  }
-
-  void _updateRemaining() {
-    if (!mounted) return;
-    final remaining = widget.endTime.difference(DateTime.now());
-    if (remaining.isNegative) {
-      _timer?.cancel();
-      _timer = null;
-    }
-    setState(() => _remaining = remaining);
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_remaining.isNegative) return const SizedBox.shrink();
-    
-    final minutes = _remaining.inMinutes.toString().padLeft(2, '0');
-    final seconds = (_remaining.inSeconds % 60).toString().padLeft(2, '0');
-    
-    return Container(
-      width: double.infinity,
-      color: Colors.orange.withAlpha(50),
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Center(
-        child: Text(
-          'Sleep in $minutes:$seconds',
-          style: const TextStyle(color: Colors.orange, fontWeight: FontWeight.bold),
-        ),
-      ),
-    );
-  }
-}
-
-class _AddBookmarkDialog extends StatefulWidget {
-  final String subtitle;
-
-  const _AddBookmarkDialog({required this.subtitle});
-
-  @override
-  State<_AddBookmarkDialog> createState() => _AddBookmarkDialogState();
-}
-
-class _AddBookmarkDialogState extends State<_AddBookmarkDialog> {
-  final TextEditingController _controller = TextEditingController();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Add Bookmark'),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(widget.subtitle, style: Theme.of(context).textTheme.bodySmall),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _controller,
-            autofocus: true,
-            maxLength: 120,
-            textCapitalization: TextCapitalization.sentences,
-            decoration: const InputDecoration(
-              labelText: 'Note (optional)',
-              border: OutlineInputBorder(),
-            ),
-            onSubmitted: (value) => Navigator.of(context).pop(value),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(_controller.text),
-          child: const Text('Save'),
-        ),
-      ],
     );
   }
 }

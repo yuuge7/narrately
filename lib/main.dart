@@ -4,8 +4,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'services/audio_handler.dart';
+import 'providers/appearance_provider.dart';
+import 'providers/home_widget_provider.dart';
 import 'providers/theme_provider.dart';
 import 'screens/main_screen.dart';
+import 'theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -13,7 +16,7 @@ Future<void> main() async {
     DeviceOrientation.portraitUp,
     DeviceOrientation.portraitDown,
   ]);
-  
+
   await initAudioService();
 
   // Declares the app as spoken audio. `willPauseWhenDucked` matters for a
@@ -35,23 +38,23 @@ class NarratelyApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(themeProvider);
+    final appearance = ref.watch(appearanceProvider);
+    // Lives for the whole app, so the home screen widget follows playback
+    // even while the app is in the background.
+    ref.watch(homeWidgetProvider);
+    final seed = paletteFor(appearance.palette).seed;
 
     return MaterialApp(
       title: 'Narrately',
+      debugShowCheckedModeBanner: false,
       themeMode: themeMode,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.deepPurple,
-          brightness: Brightness.light,
+      theme: buildAppTheme(schemeFromSeed(seed, Brightness.light)),
+      darkTheme: buildAppTheme(
+        schemeFromSeed(
+          seed,
+          Brightness.dark,
+          pureBlack: appearance.pureBlack,
         ),
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.deepPurple,
-          brightness: Brightness.dark,
-        ),
-        useMaterial3: true,
       ),
       home: const MainScreen(),
     );

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Home screen widget. Android 12 and later take these from the
+         wallpaper instead; see values-v31. -->
+    <color name="widget_background">#FFF3EDF7</color>
+    <color name="widget_on_background">#FF1D1B20</color>
+    <color name="widget_on_background_variant">#FF49454F</color>
+    <color name="widget_accent">#FF5B4BB7</color>
+    <color name="widget_on_accent">#FFFFFFFF</color>
+    <color name="widget_accent_container">#FFE5DEFF</color>
+    <color name="widget_on_accent_container">#FF170065</color>
+    <color name="widget_track">#335B4BB7</color>
+
+    <string name="widget_description">The book you are listening to, with play and skip buttons</string>
+    <string name="widget_empty_title">Narrately</string>
+    <string name="widget_empty_status">Open a book to see it here</string>
+    <string name="widget_play">Play</string>
+    <string name="widget_pause">Pause</string>
+    <string name="widget_rewind">Rewind</string>
+    <string name="widget_forward">Fast forward</string>
+    <string name="widget_stops_at">Stops at %1$s</string>
+    <string name="widget_stops_chapter_end">Stops at the end of the chapter</string>
+</resources>

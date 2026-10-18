@@ -6,7 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/book.dart';
 import '../providers/player_provider.dart';
 import '../services/book_search.dart';
-import 'player_screen.dart';
+import 'open_book.dart';
 
 /// Full-text search inside one book, jumping playback to whatever is picked.
 class BookSearchScreen extends ConsumerStatefulWidget {
@@ -54,10 +54,7 @@ class _BookSearchScreenState extends ConsumerState<BookSearchScreen> {
 
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(
-        builder: (_) => const PlayerScreen(),
-        fullscreenDialog: true,
-      ),
+      playerRoute(),
     );
   }
 

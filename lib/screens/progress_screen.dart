@@ -13,7 +13,7 @@ import '../providers/stats_provider.dart';
 import '../services/achievements.dart';
 import '../services/listening_estimate.dart';
 import '../services/listening_summary.dart';
-import 'player_screen.dart';
+import 'open_book.dart';
 
 class ProgressScreen extends ConsumerWidget {
   const ProgressScreen({super.key});
@@ -73,36 +73,25 @@ class _SectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 8, bottom: 8),
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: Theme.of(context).colorScheme.primary,
-                    fontWeight: FontWeight.bold,
-                  ),
+      child: Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(32),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 4),
+              child: Text(label, style: theme.textTheme.headlineSmall),
             ),
-          ),
-          Card(
-            elevation: 0,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-              side: BorderSide(
-                color: Theme.of(context)
-                    .colorScheme
-                    .outlineVariant
-                    .withValues(alpha: 0.5),
-              ),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: child,
-          ),
-        ],
+            child,
+          ],
+        ),
       ),
     );
   }
@@ -144,7 +133,7 @@ class _ContinueListeningCard extends ConsumerWidget {
         chapter ??= book.chapters.first;
 
         return _SectionCard(
-          label: 'CONTINUE',
+          label: 'Continue',
           child: ListTile(
             leading: CircleAvatar(
               backgroundColor: Theme.of(context).colorScheme.primaryContainer,
@@ -174,10 +163,7 @@ class _ContinueListeningCard extends ConsumerWidget {
                     savedAtMs: savedAtMs,
                   );
               Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => const PlayerScreen(),
-                  fullscreenDialog: true,
-                ),
+                playerRoute(),
               );
             },
           ),
@@ -199,7 +185,7 @@ class _TodayCard extends ConsumerWidget {
     final progress = goal > 0 ? (listened / goal).clamp(0.0, 1.0) : 0.0;
 
     return _SectionCard(
-      label: 'TODAY',
+      label: 'Today',
       child: Padding(
         padding: const EdgeInsets.all(20),
         child: Column(
@@ -263,7 +249,7 @@ class _StreakRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _SectionCard(
-      label: 'STREAKS',
+      label: 'Streaks',
       child: Row(
         children: [
           Expanded(
@@ -378,7 +364,7 @@ class _SummaryCard extends StatelessWidget {
     }
 
     return _SectionCard(
-      label: 'THIS WEEK',
+      label: 'This week',
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -533,7 +519,7 @@ class _AchievementsCard extends ConsumerWidget {
       ..sort((a, b) => b.progress.compareTo(a.progress));
 
     return _SectionCard(
-      label: 'ACHIEVEMENTS · ${unlocked.length} OF ${achievements.length}',
+      label: 'Achievements · ${unlocked.length} of ${achievements.length}',
       child: Column(
         children: [
           for (final achievement in [...unlocked, ...locked])
@@ -611,7 +597,7 @@ class _HistoryCard extends StatelessWidget {
     });
 
     return _SectionCard(
-      label: 'LAST 30 DAYS',
+      label: 'Last 30 days',
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(

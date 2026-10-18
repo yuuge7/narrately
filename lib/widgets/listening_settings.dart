@@ -6,7 +6,10 @@ import '../providers/settings_provider.dart';
 
 /// How narration moves through the text: skips, pauses, voices.
 class ListeningSettings extends ConsumerWidget {
-  const ListeningSettings({super.key});
+  /// False where the skip length has a control of its own on the screen.
+  final bool showSkip;
+
+  const ListeningSettings({super.key, this.showSkip = true});
 
   /// The skip sizes are stored in words, which is what the player can count,
   /// and shown as the time they take at an ordinary pace.
@@ -38,14 +41,16 @@ class ListeningSettings extends ConsumerWidget {
 
     return Column(
       children: [
-        _ChoiceSetting<int>(
-          title: 'Skip buttons',
-          subtitle: 'About how far back and forward they jump.',
-          options: _skipLabels,
-          selected: settings.skipWords,
-          onSelected: notifier.setSkipWords,
-        ),
-        const _SettingDivider(),
+        if (showSkip) ...[
+          _ChoiceSetting<int>(
+            title: 'Skip buttons',
+            subtitle: 'About how far back and forward they jump.',
+            options: _skipLabels,
+            selected: settings.skipWords,
+            onSelected: notifier.setSkipWords,
+          ),
+          const _SettingDivider(),
+        ],
         _ChoiceSetting<int>(
           title: 'Pause between paragraphs',
           subtitle: 'A breath at each paragraph, twice as long between chapters.',
@@ -209,3 +214,12 @@ class _ChoiceSetting<T> extends StatelessWidget {
 String skipLabel(PlaybackSettings settings) =>
     ListeningSettings._skipLabels[settings.skipWords] ??
     '${settings.skipWords} words';
+
+/// The same, spelled out, for screen readers and the settings stepper.
+String skipSpokenLabel(int skipWords) => switch (skipWords) {
+      25 => '10 seconds',
+      50 => '20 seconds',
+      75 => '30 seconds',
+      150 => '1 minute',
+      _ => '$skipWords words',
+    };

@@ -99,17 +99,15 @@ class LibraryNotifier extends Notifier<LibraryState> {
     await _init();
   }
 
-  /// Imports one or more picked books.
-  Future<void> importBooks() async {
-    state = state.withMessages(status: 'Reading files…').copyWith(isImporting: true);
-
+  /// Lets the user pick books without importing them yet, so they can be
+  /// reviewed first. Empty when the picker is cancelled or fails; a failure
+  /// is reported through [LibraryState.errorMessage].
+  Future<List<String>> pickBookFiles() async {
     try {
-      final picker = ref.read(filePickerServiceProvider);
-      await _importPaths(await picker.pickBookFiles());
+      return await ref.read(filePickerServiceProvider).pickBookFiles();
     } catch (e) {
-      state = state
-          .withMessages(error: describeError(e))
-          .copyWith(isImporting: false);
+      state = state.withMessages(error: describeError(e));
+      return const [];
     }
   }
 
@@ -122,18 +120,20 @@ class LibraryNotifier extends Notifier<LibraryState> {
   Future<bool> requestFolderAccess() =>
       ref.read(filePickerServiceProvider).requestFolderAccess();
 
-  /// Imports every book in a folder the user picks, subfolders included.
-  Future<void> importFolder() async {
+  /// Lets the user choose a folder and lists every book in it, subfolders
+  /// included. Null when cancelled or when nothing was found; the second is
+  /// reported through [LibraryState.errorMessage].
+  Future<List<String>?> findBooksInFolder() async {
     state = state
         .withMessages(status: 'Looking for books…')
         .copyWith(isImporting: true);
 
     try {
-      final picker = ref.read(filePickerServiceProvider);
-      final folder = await picker.pickBookFolder();
+      final folder =
+          await ref.read(filePickerServiceProvider).pickBookFolder();
       if (folder == null) {
         state = state.withMessages().copyWith(isImporting: false);
-        return;
+        return null;
       }
 
       final paths = await compute(findBookFiles, folder);
@@ -143,16 +143,48 @@ class LibraryNotifier extends Notifier<LibraryState> {
               error: 'No EPUB, PDF or text files were found in that folder.',
             )
             .copyWith(isImporting: false);
-        return;
+        return null;
       }
 
-      await _importPaths(paths);
+      state = state.withMessages().copyWith(isImporting: false);
+      return paths;
     } catch (e) {
       state = state
           .withMessages(error: describeError(e))
           .copyWith(isImporting: false);
+      return null;
     }
   }
+
+  /// Which of [paths] hold a book that is already in the library.
+  ///
+  /// Only a hint for the review screen: if the files cannot be read here,
+  /// nothing is marked, and the import itself reports what went wrong.
+  Future<Set<String>> alreadyInLibrary(List<String> paths) async {
+    try {
+      final hashes = await _fingerprintAndBackfill(paths);
+      return {
+        for (final path in paths)
+          if (hashes[path] case final hash? when _bookWithHash(hash) != null)
+            path,
+      };
+    } catch (e) {
+      debugPrint('Could not check for duplicates: $e');
+      return const {};
+    }
+  }
+
+  /// Imports the books the user confirmed on the review screen.
+  Future<void> importPaths(List<String> paths) async {
+    state = state
+        .withMessages(status: 'Reading files…')
+        .copyWith(isImporting: true);
+    await _importPaths(paths);
+  }
+
+  /// Fingerprints worked out while the import was being reviewed, so the
+  /// files are not read twice.
+  final Map<String, String> _knownHashes = {};
 
   /// Each file is handled on its own: one unreadable PDF in a selection of six
   /// no longer aborts the other five, and the result says what happened to
@@ -211,6 +243,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
         }
       }
 
+      _knownHashes.clear();
       state = state.withMessages(
         notice: _successSummary(imported, skipped),
         error: _failureSummary(failed),
@@ -258,10 +291,21 @@ class LibraryNotifier extends Notifier<LibraryState> {
     final legacy =
         state.books.where((b) => b.contentHash == null).toList(growable: false);
 
-    final hashes = await compute(
-      fingerprintFiles,
-      <String>[...paths, ...legacy.map((b) => b.filePath)],
-    );
+    final unknown = [
+      for (final path in paths)
+        if (!_knownHashes.containsKey(path)) path,
+    ];
+    final hashes = {
+      for (final path in paths) path: ?_knownHashes[path],
+      ...await compute(
+        fingerprintFiles,
+        <String>[...unknown, ...legacy.map((b) => b.filePath)],
+      ),
+    };
+    for (final path in paths) {
+      final hash = hashes[path];
+      if (hash != null) _knownHashes[path] = hash;
+    }
 
     final db = ref.read(databaseServiceProvider);
     for (final book in legacy) {

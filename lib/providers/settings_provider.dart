@@ -58,6 +58,12 @@ class SettingsNotifier extends Notifier<PlaybackSettings> {
         state.copyWith(sleepFade: enabled),
       );
 
+  Future<void> setShakeToReset(bool enabled) => _save(
+        PlaybackSettings.keyShakeToReset,
+        _flag(enabled),
+        state.copyWith(shakeToReset: enabled),
+      );
+
   Future<void> setSkipFootnotes(bool enabled) => _save(
         PlaybackSettings.keySkipFootnotes,
         _flag(enabled),
