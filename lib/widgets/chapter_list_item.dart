@@ -28,7 +28,8 @@ class ChapterListItem extends StatelessWidget {
     return ListTile(
       title: Text(chapter.title),
       subtitle: Text(
-        '${chapter.wordCount} words • ${formatDuration(length)}',
+        '${chapter.wordCount} ${chapter.wordCount == 1 ? 'word' : 'words'}'
+        ' • ${formatDuration(length)}',
       ),
       leading: CircleAvatar(
         child: Text('${chapter.index + 1}'),

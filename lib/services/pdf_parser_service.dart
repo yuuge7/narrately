@@ -6,15 +6,17 @@ import '../models/book.dart';
 import '../models/chapter.dart';
 import 'book_parse_exception.dart';
 import 'epub_parser_service.dart';
+import 'text_decoder.dart';
 
 class PdfParserService {
   final _uuid = const Uuid();
 
   Future<Book> parsePdf(String filePath) async {
+    PdfDocument? opened;
     try {
       final bytes = await File(filePath).readAsBytes();
-      final document = PdfDocument(inputBytes: bytes);
-      
+      final document = opened = PdfDocument(inputBytes: bytes);
+
       final title = p.basenameWithoutExtension(filePath);
       final author = 'Unknown Author'; // Hard to reliably extract author from PDF metadata without parsing XMP
       
@@ -25,9 +27,16 @@ class PdfParserService {
       final bookmarksInfo = _extractBookmarks(document);
       
       if (bookmarksInfo.isNotEmpty) {
-        // Sort by page index
-        bookmarksInfo.sort((a, b) => a.pageIndex.compareTo(b.pageIndex));
-        
+        // Sort by page index. Bookmarks on the same page stay in the order
+        // the document lists them, which List.sort does not promise.
+        final order = {
+          for (final (i, bm) in bookmarksInfo.indexed) bm: i,
+        };
+        bookmarksInfo.sort((a, b) {
+          final byPage = a.pageIndex.compareTo(b.pageIndex);
+          return byPage != 0 ? byPage : order[a]!.compareTo(order[b]!);
+        });
+
         // Remove duplicates on the same page by keeping the first one
         final uniqueBookmarks = <_PdfBookmarkInfo>[];
         for (final bm in bookmarksInfo) {
@@ -38,6 +47,27 @@ class PdfParserService {
           }
         }
         
+        // A document can start its bookmarks well into the text. Whatever
+        // comes before the first one was dropped without a word; now only a
+        // short stretch is, which is a title page or a table of contents.
+        final firstPage = uniqueBookmarks.first.pageIndex;
+        if (firstPage > 0) {
+          final text = _cleanText(
+            _extractText(document, 0, firstPage - 1),
+          );
+          final wordCount = EpubParserService.countWords(text);
+          if (wordCount >= _minLeadingWords) {
+            chapters.add(Chapter(
+              id: _uuid.v4(),
+              bookId: bookId,
+              index: 0,
+              title: firstPage == 1 ? 'Page 1' : 'Pages 1 - $firstPage',
+              textContent: text,
+              wordCount: wordCount,
+            ));
+          }
+        }
+
         for (int i = 0; i < uniqueBookmarks.length; i++) {
           final bm = uniqueBookmarks[i];
           final startPage = bm.pageIndex;
@@ -48,7 +78,7 @@ class PdfParserService {
               : document.pages.count - 1;
               
           if (startPage <= endPage) {
-            final text = PdfTextExtractor(document).extractText(startPageIndex: startPage, endPageIndex: endPage);
+            final text = _extractText(document, startPage, endPage);
             final cleanedText = _cleanText(text);
             final wordCount = EpubParserService.countWords(cleanedText);
             
@@ -93,7 +123,7 @@ class PdfParserService {
           final startPage = i;
           final endPage = (i + pagesPerChapter - 1).clamp(0, totalPages - 1);
           
-          final text = PdfTextExtractor(document).extractText(startPageIndex: startPage, endPageIndex: endPage);
+          final text = _extractText(document, startPage, endPage);
           final cleanedText = _cleanText(text);
           final wordCount = EpubParserService.countWords(cleanedText);
           
@@ -110,8 +140,13 @@ class PdfParserService {
         }
       }
       
-      document.dispose();
-      
+      if (chapters.isEmpty) {
+        throw const BookParseException(
+          'This PDF has no text to read aloud. It is probably a scan, which '
+          'is only pictures of the pages.',
+        );
+      }
+
       return Book(
         id: bookId,
         title: title,
@@ -120,12 +155,19 @@ class PdfParserService {
         coverImagePath: null, // PDF cover extraction is complex, skip for now
         chapters: chapters,
       );
+    } on BookParseException {
+      rethrow;
     } catch (e) {
       throw BookParseException(
         'This PDF could not be read: ${describeError(e)}',
       );
+    } finally {
+      opened?.dispose();
     }
   }
+
+  /// Words before the first bookmark that are worth keeping as a chapter.
+  static const int _minLeadingWords = 300;
   
   List<_PdfBookmarkInfo> _extractBookmarks(PdfDocument document) {
     final result = <_PdfBookmarkInfo>[];
@@ -139,7 +181,7 @@ class PdfParserService {
     }
     return result;
   }
-  
+
   void _processBookmark(PdfBookmark bookmark, PdfDocument document, List<_PdfBookmarkInfo> result) {
     try {
       if (bookmark.destination != null) {
@@ -149,8 +191,11 @@ class PdfParserService {
           result.add(_PdfBookmarkInfo(title: bookmark.title, pageIndex: pageIndex));
         }
       }
-      
-      // Process children
+    } catch (e) {
+      // A bookmark that leads nowhere can still have children that do not.
+    }
+
+    try {
       for (int i = 0; i < bookmark.count; i++) {
         _processBookmark(bookmark[i], document, result);
       }
@@ -159,9 +204,63 @@ class PdfParserService {
     }
   }
 
+  /// The text of the pages from [first] to [last].
+  ///
+  /// Many PDFs, everything typeset with LaTeX among them, hold no spaces:
+  /// the words are only placed apart. `extractText` runs those together into
+  /// one endless word, while the line extractor goes by the distances.
+  static String _extractText(PdfDocument document, int first, int last) {
+    final extractor = PdfTextExtractor(document);
+    final text =
+        extractor.extractText(startPageIndex: first, endPageIndex: last);
+    final words = EpubParserService.countWords(text);
+    if (text.length < 40 || text.length < words * _longWords) return text;
+
+    final spaced = _joinLines(
+      extractor.extractTextLines(startPageIndex: first, endPageIndex: last),
+    );
+    // Languages written without spaces look the same, and are left alone.
+    return EpubParserService.countWords(spaced) >= words * 2 ? spaced : text;
+  }
+
+  /// Characters per word, spaces included, that no language averages.
+  static const int _longWords = 15;
+
+  /// Puts lines back together as text, with a blank line where the distance
+  /// between two of them shows a new paragraph.
+  static String _joinLines(List<TextLine> lines) {
+    final text = StringBuffer();
+    TextLine? previous;
+    for (final line in lines) {
+      if (line.text.trim().isEmpty) continue;
+      if (previous != null) {
+        final before = previous.bounds;
+        final now = line.bounds;
+        if (line.pageIndex != previous.pageIndex) {
+          // A sentence can go on over the page.
+          final ended = RegExp(r'[.!?…:”"»]\s*$').hasMatch(previous.text);
+          text.write(ended ? '\n\n' : '\n');
+        } else if (now.top < before.bottom &&
+            now.bottom > before.top &&
+            now.left >= before.right - 1) {
+          // Still the same line, after a change of font or a raised number.
+          if (now.left - before.right > 1) text.write(' ');
+        } else if (now.top - before.bottom > before.height * 0.4 ||
+            now.top < before.top) {
+          text.write('\n\n');
+        } else {
+          text.write('\n');
+        }
+      }
+      text.write(line.text.trim());
+      previous = line;
+    }
+    return text.toString();
+  }
+
   String _cleanText(String text) {
     // Basic cleanup for PDF extracted text
-    var cleaned = text.replaceAll(RegExp(r'\r\n'), '\n');
+    var cleaned = stripControlCharacters(text.replaceAll('\r\n', '\n'));
     // Remove multiple consecutive newlines
     cleaned = cleaned.replaceAll(RegExp(r'\n{3,}'), '\n\n');
     return cleaned.trim();

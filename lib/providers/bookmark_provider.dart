@@ -30,6 +30,7 @@ class BookmarkNotifier extends Notifier<void> {
     int charOffset,
     String note, {
     BookmarkKind kind = BookmarkKind.bookmark,
+    DateTime? createdAt,
   }) async {
     final db = ref.read(databaseServiceProvider);
     final id = const Uuid().v4();
@@ -41,6 +42,7 @@ class BookmarkNotifier extends Notifier<void> {
       charOffset,
       note,
       kind: bookmarkKindKey(kind),
+      createdAt: createdAt,
     );
     ref.invalidate(bookmarksProvider(bookId));
   }

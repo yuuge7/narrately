@@ -82,15 +82,21 @@ class ShelfNotifier extends Notifier<ShelfState> {
   }
 
   Future<void> setBookShelves(String bookId, Set<String> shelfIds) async {
-    await ref.read(databaseServiceProvider).setBookShelves(bookId, shelfIds);
-
     final books = <String, Set<String>>{};
     for (final shelf in state.shelves) {
       final members = {...state.booksOn(shelf.id)}..remove(bookId);
       if (shelfIds.contains(shelf.id)) members.add(bookId);
       if (members.isNotEmpty) books[shelf.id] = members;
     }
+    // Before the write, so a second box ticked right after the first starts
+    // from what the first one chose.
     state = ShelfState(shelves: state.shelves, books: books);
+    try {
+      await ref.read(databaseServiceProvider).setBookShelves(bookId, shelfIds);
+    } catch (_) {
+      await _load();
+      rethrow;
+    }
   }
 
   /// Drops a deleted book from every shelf in memory. The database rows go

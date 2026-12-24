@@ -44,13 +44,13 @@ Future<void> loadBook(ProviderRead read, Book book, {required bool play}) async 
     }
   }
 
-  // A finished book starts again from the top rather than replaying its
-  // last sentence and stopping.
-  final atEnd = charOffset != null &&
-      chapter.index == book.chapters.length - 1 &&
-      charOffset >= chapter.textContent.length;
-  if (atEnd) {
-    chapter = book.chapters.first;
+  // Stopped at the very end of a chapter: go on with the next one, and start
+  // a finished book from the top, rather than replaying the last sentence.
+  if (charOffset != null && charOffset >= chapter.textContent.length) {
+    final next = chapter.index + 1;
+    chapter = next < book.chapters.length
+        ? book.chapters[next]
+        : book.chapters.first;
     chunkIndex = 0;
     charOffset = 0;
     savedAtMs = null;
@@ -63,5 +63,6 @@ Future<void> loadBook(ProviderRead read, Book book, {required bool play}) async 
     forceRestart: true,
     autoPlay: play,
     savedAtMs: savedAtMs,
+    keepSavedPosition: true,
   );
 }

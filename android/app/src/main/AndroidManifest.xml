@@ -21,6 +21,7 @@
     <application
         android:label="Narrately"
         android:name="${applicationName}"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:requestLegacyExternalStorage="true">
         

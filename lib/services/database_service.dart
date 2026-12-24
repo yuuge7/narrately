@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:path/path.dart';
@@ -8,12 +9,18 @@ import '../models/playback_event.dart';
 import '../models/pronunciation.dart';
 import '../models/shelf.dart';
 import '../models/user_stats.dart';
+import 'book_parse_exception.dart';
 
 class DatabaseService {
   static const int _schemaVersion = 11;
 
   /// History kept per book. Older events are pruned as new ones arrive.
   static const int _eventsPerBook = 400;
+
+  /// Longest chapter text, in bytes, read in the same query as the rest of
+  /// the row. Android hands rows over through a window of about 2 MB and
+  /// refuses one that does not fit, so longer texts are read in slices.
+  static const int _inlineTextBytes = 512 * 1024;
 
   Database? _db;
   Future<Database>? _opening;
@@ -37,8 +44,16 @@ class DatabaseService {
   Future<Database> _open() async {
     final dbPath = await getDatabasesPath();
     final path = join(dbPath, 'narrately.db');
+    await _recoverInterruptedRestore(path);
 
-    final db = await openDatabase(
+    final db = await _openAt(path);
+    _db = db;
+    return db;
+  }
+
+  /// Opens the database at [path], creating or upgrading its tables.
+  Future<Database> _openAt(String path) {
+    return openDatabase(
       path,
       version: _schemaVersion,
       onConfigure: (db) async {
@@ -56,9 +71,6 @@ class DatabaseService {
         await _addMissingColumns(db);
       },
     );
-
-    _db = db;
-    return db;
   }
 
   Future<void> _createTables(Database db) async {
@@ -247,35 +259,46 @@ class DatabaseService {
   }
 
   Future<UserStats> getUserStats() async {
-    final db = await _database;
-    final List<Map<String, dynamic>> maps =
-        await db.query('user_stats', where: 'id = 1');
-    if (maps.isNotEmpty) {
-      return UserStats.fromMap(maps.first);
-    } else {
-      final defaultStats = UserStats(
-        lastListenedDate: DateTime.now().toIso8601String().split('T')[0],
-      );
-      // On a fresh install the stats and the player both ask at launch, and
-      // both find no row. The second insert must not fail on the first one's
-      // row, so it is ignored and the row that won is read back.
-      await db.insert(
-        'user_stats',
-        defaultStats.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.ignore,
-      );
-      final created = await db.query('user_stats', where: 'id = 1');
-      return created.isEmpty ? defaultStats : UserStats.fromMap(created.first);
-    }
+    return _readUserStats(await _database);
   }
 
-  Future<void> updateUserStats(UserStats stats) async {
-    final db = await _database;
+  Future<UserStats> _readUserStats(DatabaseExecutor db) async {
+    final maps = await db.query('user_stats', where: 'id = 1');
+    if (maps.isNotEmpty) return UserStats.fromMap(maps.first);
+
+    final defaultStats = UserStats(
+      lastListenedDate: DateTime.now().toIso8601String().split('T')[0],
+    );
+    // On a fresh install the stats and the player both ask at launch, and
+    // both find no row. The second insert must not fail on the first one's
+    // row, so it is ignored and the row that won is read back.
     await db.insert(
       'user_stats',
-      stats.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
+      defaultStats.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.ignore,
     );
+    final created = await db.query('user_stats', where: 'id = 1');
+    return created.isEmpty ? defaultStats : UserStats.fromMap(created.first);
+  }
+
+  /// Applies [change] to the stats row and returns what was stored.
+  ///
+  /// The row is written whole and two notifiers write it, so the read and the
+  /// write happen in one transaction. With a gap between them, a voice picked
+  /// while listening time was being saved was put back to the old one.
+  Future<UserStats> modifyUserStats(
+    UserStats Function(UserStats current) change,
+  ) async {
+    final db = await _database;
+    return db.transaction((txn) async {
+      final updated = change(await _readUserStats(txn));
+      await txn.insert(
+        'user_stats',
+        updated.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      return updated;
+    });
   }
 
   Future<void> insertBook(Book book) async {
@@ -387,22 +410,55 @@ class DatabaseService {
 
   Future<List<Book>> getAllBooks() async {
     final db = await _database;
-    final List<Map<String, dynamic>> bookMaps = await db.query('books');
+    // The library's default order is the order books were added in, which is
+    // what the row id records.
+    final bookMaps = await db.query('books', orderBy: 'rowid ASC');
 
-    List<Book> books = [];
-    for (var bookMap in bookMaps) {
-      final List<Map<String, dynamic>> chapterMaps = await db.query(
-        'chapters',
-        where: 'book_id = ?',
-        whereArgs: [bookMap['id']],
-        orderBy: 'chapter_index ASC',
+    final books = <Book>[];
+    for (final bookMap in bookMaps) {
+      final rows = await db.rawQuery(
+        'SELECT id, book_id, chapter_index, title, word_count, '
+        'CASE WHEN length(CAST(text_content AS BLOB)) <= $_inlineTextBytes '
+        'THEN text_content END AS text_content, '
+        'length(CAST(text_content AS BLOB)) AS text_bytes '
+        'FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC',
+        [bookMap['id']],
       );
 
-      final chapters = chapterMaps.map((c) => Chapter.fromMap(c)).toList();
+      final chapters = <Chapter>[];
+      for (final row in rows) {
+        final text = row['text_content'] as String? ??
+            await _readLongText(
+              db,
+              row['id'] as String,
+              (row['text_bytes'] as int?) ?? 0,
+            );
+        chapters.add(Chapter.fromMap({...row, 'text_content': text}));
+      }
       books.add(Book.fromMap(bookMap, chapters: chapters));
     }
 
     return books;
+  }
+
+  /// Reads the text of one chapter in slices small enough for Android's
+  /// cursor window.
+  ///
+  /// The slices are bytes rather than characters: `substr` on text has to
+  /// count characters from the start every time, and a slice boundary inside
+  /// a character does not matter when they are only decoded once joined.
+  Future<String> _readLongText(Database db, String chapterId, int length) async {
+    final bytes = BytesBuilder(copy: false);
+    for (var start = 1; start <= length; start += _inlineTextBytes) {
+      final rows = await db.rawQuery(
+        'SELECT substr(CAST(text_content AS BLOB), $start, $_inlineTextBytes) '
+        'AS part FROM chapters WHERE id = ?',
+        [chapterId],
+      );
+      if (rows.isEmpty) break;
+      bytes.add(rows.first['part'] as Uint8List);
+    }
+    return utf8.decode(bytes.takeBytes(), allowMalformed: true);
   }
 
   Future<void> savePlaybackState(
@@ -490,6 +546,7 @@ class DatabaseService {
     int charOffset,
     String note, {
     String kind = 'bookmark',
+    DateTime? createdAt,
   }) async {
     final db = await _database;
     await db.insert(
@@ -502,7 +559,7 @@ class DatabaseService {
         'char_offset': charOffset,
         'note': note,
         'kind': kind,
-        'created_at': DateTime.now().toIso8601String(),
+        'created_at': (createdAt ?? DateTime.now()).toIso8601String(),
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
@@ -795,25 +852,132 @@ class DatabaseService {
     }
   }
 
+  static const List<String> _databaseFiles = ['', '-wal', '-shm'];
+
+  /// Where the current database waits while a backup takes its place.
+  static String _previousPath(String livePath) => '$livePath.previous';
+
   /// Replaces the live database with the backup at [path].
   ///
-  /// The side files are removed as well: leaving a `-wal` that belongs to the
-  /// old database next to a restored one corrupts it on the next open.
+  /// The backup is copied, checked and upgraded next to the live database
+  /// first, and the live one is only set aside once that has worked. A backup
+  /// that is damaged, or that a newer version of the app made, therefore
+  /// leaves the library as it was.
   Future<void> restoreFrom(String path) async {
     final db = await _database;
     final livePath = db.path;
+    final stagedPath = '$livePath.restore';
 
-    await db.close();
-    _db = null;
-    _opening = null;
-
-    for (final suffix in const ['', '-wal', '-shm']) {
-      final file = File('$livePath$suffix');
-      if (await file.exists()) await file.delete();
+    await _deleteDatabaseFiles(stagedPath);
+    try {
+      await File(path).copy(stagedPath);
+      await _prepareBackup(stagedPath);
+    } catch (_) {
+      await _deleteDatabaseFiles(stagedPath);
+      rethrow;
     }
 
-    await File(path).copy(livePath);
-    await _database;
+    // Anything that asks for the database during the swap waits for it to
+    // finish, instead of opening an empty one in the gap.
+    _db = null;
+    final swap = _swapIn(db, stagedPath, livePath);
+    _opening = swap;
+    try {
+      await swap;
+    } catch (_) {
+      _opening = null;
+      rethrow;
+    }
+  }
+
+  /// Makes sure the copied backup is sound and brings it up to this version.
+  Future<void> _prepareBackup(String path) async {
+    final probe = await openDatabase(path, singleInstance: false);
+    try {
+      final version = await probe.getVersion();
+      if (version > _schemaVersion) {
+        throw const BookParseException(
+          'This backup was made by a newer version of Narrately. Update the '
+          'app, then restore it again.',
+        );
+      }
+      final check = await probe.rawQuery('PRAGMA quick_check(1)');
+      if (check.isEmpty || check.first.values.first != 'ok') {
+        throw const BookParseException(
+          'This backup is damaged and was not restored.',
+        );
+      }
+    } finally {
+      await probe.close();
+    }
+
+    final upgraded = await _openAt(path);
+    try {
+      await upgraded.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');
+    } finally {
+      await upgraded.close();
+    }
+  }
+
+  Future<Database> _swapIn(
+    Database current,
+    String stagedPath,
+    String livePath,
+  ) async {
+    final previousPath = _previousPath(livePath);
+    await _deleteDatabaseFiles(previousPath);
+    await current.close();
+
+    final Database db;
+    try {
+      await _moveDatabaseFiles(livePath, previousPath);
+      await _moveDatabaseFiles(stagedPath, livePath);
+      db = await _openAt(livePath);
+    } catch (_) {
+      if (await File(previousPath).exists()) {
+        await _deleteDatabaseFiles(livePath);
+        await _moveDatabaseFiles(previousPath, livePath);
+      }
+      rethrow;
+    }
+
+    // The backup is in place now, and nothing may undo that any more.
+    _db = db;
+    try {
+      await _deleteDatabaseFiles(previousPath);
+    } on FileSystemException {
+      // Cleared away at the next launch instead.
+    }
+    return db;
+  }
+
+  /// Puts the old database back if the app was killed half way through a
+  /// restore, after it was set aside and before the backup took its place.
+  Future<void> _recoverInterruptedRestore(String livePath) async {
+    final previousPath = _previousPath(livePath);
+    if (!await File(previousPath).exists()) return;
+    if (await File(livePath).exists()) {
+      await _deleteDatabaseFiles(previousPath);
+    } else {
+      await _moveDatabaseFiles(previousPath, livePath);
+    }
+  }
+
+  /// The side files go along with the database: a `-wal` that belongs to one
+  /// database corrupts another one it ends up next to.
+  Future<void> _moveDatabaseFiles(String from, String to) async {
+    // The main file moves last, so its presence means the move completed.
+    for (final suffix in _databaseFiles.reversed) {
+      final file = File('$from$suffix');
+      if (await file.exists()) await file.rename('$to$suffix');
+    }
+  }
+
+  Future<void> _deleteDatabaseFiles(String path) async {
+    for (final suffix in _databaseFiles) {
+      final file = File('$path$suffix');
+      if (await file.exists()) await file.delete();
+    }
   }
 
   Future<void> close() async {

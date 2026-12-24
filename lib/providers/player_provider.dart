@@ -11,6 +11,7 @@ import '../services/tts_service.dart';
 import '../services/text_chunker.dart';
 import '../services/voice_matcher.dart';
 import '../services/audio_handler.dart';
+import '../services/book_parse_exception.dart';
 import '../services/dialogue_detector.dart';
 import '../services/language_detector.dart';
 import '../services/listening_estimate.dart';
@@ -97,6 +98,10 @@ class PlayerState {
   /// Set for a short while after a seek or a jump; see [JumpBack].
   final JumpBack? jumpBack;
 
+  /// Why narration stopped on its own, in words for the listener. Cleared the
+  /// next time something is played.
+  final String? errorMessage;
+
   const PlayerState({
     this.currentChapter,
     this.isPlaying = false,
@@ -109,6 +114,7 @@ class PlayerState {
     this.sleepTimerEndTime,
     this.stopAtChapterEnd = false,
     this.jumpBack,
+    this.errorMessage,
   });
 
   PlayerState copyWith({
@@ -124,6 +130,8 @@ class PlayerState {
     bool? stopAtChapterEnd,
     JumpBack? jumpBack,
     bool clearJumpBack = false,
+    String? errorMessage,
+    bool clearError = false,
   }) {
     return PlayerState(
       currentChapter: currentChapter ?? this.currentChapter,
@@ -137,6 +145,25 @@ class PlayerState {
       sleepTimerEndTime: sleepTimerEndTime ?? this.sleepTimerEndTime,
       stopAtChapterEnd: stopAtChapterEnd ?? this.stopAtChapterEnd,
       jumpBack: clearJumpBack ? null : (jumpBack ?? this.jumpBack),
+      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+    );
+  }
+
+  /// Sets the voice, or clears it, which copyWith cannot do.
+  PlayerState withVoice(String? name, String? locale) {
+    return PlayerState(
+      currentChapter: currentChapter,
+      isPlaying: isPlaying,
+      playbackSpeed: playbackSpeed,
+      playbackPitch: playbackPitch,
+      voiceName: name,
+      voiceLocale: locale,
+      currentChunks: currentChunks,
+      currentChunkIndex: currentChunkIndex,
+      sleepTimerEndTime: sleepTimerEndTime,
+      stopAtChapterEnd: stopAtChapterEnd,
+      jumpBack: jumpBack,
+      errorMessage: errorMessage,
     );
   }
 
@@ -155,6 +182,7 @@ class PlayerState {
       sleepTimerEndTime: null,
       stopAtChapterEnd: false,
       jumpBack: jumpBack,
+      errorMessage: errorMessage,
     );
   }
 
@@ -184,6 +212,29 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// waited — for the engine to stop, for a paragraph pause — compares the
   /// value it started with against this before it speaks.
   int _utterance = 0;
+
+  /// Bumped by every [playChapter] and every [pause]. Opening a chapter has
+  /// to wait for settings and voices, and what the listener does meanwhile
+  /// must win: a second book opened replaces the first, and a pause keeps the
+  /// chapter from starting to play.
+  int _openings = 0;
+  int _pauses = 0;
+
+  /// Bumped whenever a voice is asked for, so a slow voice lookup for one
+  /// book does not land on the next.
+  int _voiceRequests = 0;
+
+  /// True once the loaded chapter has been read to its last word and
+  /// narration stopped there. Playing from here goes on to the next chapter,
+  /// or back to the start of a finished book, instead of repeating the last
+  /// sentence.
+  bool _atChapterEnd = false;
+
+  /// Fires when the engine was given text and never began to speak. Without
+  /// a speech engine on the phone there is no error callback at all: the
+  /// call never returns.
+  Timer? _startWatch;
+  static const Duration _startTimeout = Duration(seconds: 20);
 
   /// True from the moment an utterance is handed to the engine until its
   /// completion is handled, so a stray callback during a pause is ignored.
@@ -248,6 +299,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// picks a voice by hand, so an automatic switch never discards their choice.
   final Map<String, Map<String, String>> _voiceByLanguage = {};
 
+  /// Voice picked by hand while a book was open, by book id. It wins over the
+  /// book's language: a voice chosen for a book must still be reading it
+  /// after a pause.
+  final Map<String, Map<String, String>> _voiceByBook = {};
+
   /// The voice saved in user_stats, used for books whose language is unknown.
   Map<String, String>? _preferredVoice;
 
@@ -259,7 +315,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
   PlayerState build() {
     _ttsService = ref.watch(ttsServiceProvider);
     _disposed = false;
+    _forgetSession();
 
+    _ttsService.setStartHandler(_stopStartWatch);
     _ttsService.setCompletionHandler(() {
       _onUtteranceFinished();
     });
@@ -267,16 +325,14 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // Only a real synthesis error means playback stopped. The cancel callback
     // also fires every time a new utterance flushes the previous one, so using
     // it here left isPlaying false while the engine kept reading aloud.
-    _ttsService.setErrorHandler((message) {
-      _awaitingCompletion = false;
-      _stopTimer();
-      state = state.copyWith(isPlaying: false);
-      _clearSpokenWord();
-      _updateAudioServiceState(false);
+    _ttsService.setErrorHandler((Object? message) {
+      if (_flushes > 0 || !_awaitingCompletion) return;
+      unawaited(_onSpeechFailed(message));
     });
 
     _ttsService.setProgressHandler((text, start, end, word) {
       if (_disposed || !state.isPlaying) return;
+      _stopStartWatch();
       if (_segmentIndex >= _segments.length) return;
 
       // The engine counts in the text it was given, which is not always the
@@ -303,6 +359,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _disposed = true;
       _listenTimer?.cancel();
       _listenTimer = null;
+      _stopStartWatch();
       _cancelSleepTimer();
       _stopWatchingShakes();
       _jumpBackTimer?.cancel();
@@ -316,6 +373,31 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _listenForAudioInterruptions();
 
     return const PlayerState();
+  }
+
+  /// Drops what was learnt from the database and the engine. The notifier
+  /// object outlives a rebuild, and after a backup is restored all of it
+  /// belongs to the library that was replaced.
+  void _forgetSession() {
+    ++_utterance;
+    _awaitingCompletion = false;
+    _atChapterEnd = false;
+    _segments = const [];
+    _segmentIndex = 0;
+    _enginePitch = null;
+    _engineVolume = null;
+    _pausedAt = null;
+    _pace.clear();
+    _unsavedPace.clear();
+    _contextChapterId = null;
+    _detectedLanguage.clear();
+    _unflushedSeconds = 0;
+    _sleepEndedAt = null;
+    _pausedByInterruption = false;
+    _voiceByLanguage.clear();
+    _voiceByBook.clear();
+    _preferredVoice = null;
+    _defaultSpeed = 1.0;
   }
 
   /// Completes once the saved speed, pitch and voice have been applied.
@@ -337,8 +419,6 @@ class PlayerNotifier extends Notifier<PlayerState> {
     state = state.copyWith(
       playbackSpeed: stats.preferredSpeed,
       playbackPitch: stats.preferredPitch,
-      voiceName: stats.preferredVoiceName,
-      voiceLocale: stats.preferredVoiceLocale,
     );
 
     await _ttsService.setSpeechRate(stats.preferredSpeed);
@@ -349,7 +429,14 @@ class PlayerNotifier extends Notifier<PlayerState> {
         'name': stats.preferredVoiceName!,
         'locale': stats.preferredVoiceLocale!,
       };
-      await _ttsService.setVoice(saved);
+      // Claiming a voice the engine does not have would make every book in
+      // its language look matched already, and be read by whatever voice the
+      // engine fell back to.
+      if (!await _ttsService.setVoice(saved) || _disposed) return;
+      state = state.copyWith(
+        voiceName: saved['name'],
+        voiceLocale: saved['locale'],
+      );
       _preferredVoice = saved;
 
       final code = primaryLanguageCode(stats.preferredVoiceLocale);
@@ -434,20 +521,35 @@ class PlayerNotifier extends Notifier<PlayerState> {
     final seconds = _unflushedSeconds;
     _unflushedSeconds = 0;
     if (_disposed) return;
-    ref.read(statsProvider.notifier).addListenTime(seconds);
+    unawaited(_recordListenTime(seconds));
 
     final chapter = state.currentChapter;
     if (chapter != null) unawaited(_recordBookListening(chapter, seconds));
   }
 
+  /// Like the history, the totals are best-effort: losing five seconds of
+  /// them must not interrupt playback.
+  Future<void> _recordListenTime(int seconds) async {
+    try {
+      await ref.read(statsProvider.notifier).addListenTime(seconds);
+    } catch (e) {
+      debugPrint('Could not record listening time: $e');
+    }
+  }
+
   /// The same seconds again, filed under the book they were spent on.
   Future<void> _recordBookListening(Chapter chapter, int seconds) async {
-    await ref.read(databaseServiceProvider).addBookListenTime(
-          chapter.bookId,
-          dayKey(DateTime.now()),
-          seconds,
-          _languageCodeFor(chapter),
-        );
+    try {
+      await ref.read(databaseServiceProvider).addBookListenTime(
+            chapter.bookId,
+            dayKey(DateTime.now()),
+            seconds,
+            _languageCodeFor(chapter),
+          );
+    } catch (e) {
+      debugPrint('Could not record listening time: $e');
+      return;
+    }
     if (_disposed) return;
     ref.invalidate(bookListenTotalsProvider);
     ref.invalidate(languageListenTotalsProvider);
@@ -476,8 +578,14 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _cancelSleepTimer();
     final left = endTime.difference(DateTime.now());
     _sleepTimer = Timer(left.isNegative ? Duration.zero : left, () {
-      pause(reason: PlaybackEventKind.sleepEnded);
+      final wasPlaying = state.isPlaying;
+      unawaited(pause(reason: PlaybackEventKind.sleepEnded));
       state = state.withoutSleepTimer();
+      if (!wasPlaying) {
+        // Already paused by hand. A shake must not start the book again.
+        _stopWatchingShakes();
+        return;
+      }
       _sleepEndedAt = DateTime.now();
       _shakeGraceTimer?.cancel();
       _shakeGraceTimer = Timer(_shakeGrace, _stopWatchingShakes);
@@ -718,13 +826,25 @@ class PlayerNotifier extends Notifier<PlayerState> {
   Future<void> _savePosition({int? charOffset}) async {
     final chapter = state.currentChapter;
     if (chapter == null || _disposed) return;
+    // The book was deleted while it was loaded; there is no row to save to.
+    if (_bookFor(chapter) == null) return;
 
-    await ref.read(databaseServiceProvider).savePlaybackState(
-          chapter.bookId,
-          chapter.id,
-          state.currentChunkIndex,
-          charOffset ?? _currentOffset,
-        );
+    try {
+      await ref.read(databaseServiceProvider).savePlaybackState(
+            chapter.bookId,
+            chapter.id,
+            state.currentChunkIndex,
+            charOffset ?? _currentOffset,
+          );
+    } catch (e) {
+      // The narration goes on, but the listener has to know their place is
+      // not being kept.
+      if (_disposed) return;
+      state = state.copyWith(
+        errorMessage: 'Your place could not be saved: ${describeError(e)}',
+      );
+      return;
+    }
     if (_disposed) return;
     ref.invalidate(recentPlaybackProvider);
   }
@@ -761,18 +881,17 @@ class PlayerNotifier extends Notifier<PlayerState> {
 
   void _updateAudioServiceState(bool playing) {
     final chapter = state.currentChapter;
-    if (chapter != null) {
-      final bookTitle = _bookFor(chapter)?.title ?? 'Unknown Book';
+    if (chapter == null) return;
+    final bookTitle = _bookFor(chapter)?.title ?? 'Unknown Book';
 
-      audioHandler?.mediaItem.add(MediaItem(
-        id: chapter.id,
-        title: chapter.title,
-        artist: bookTitle,
-        // An estimate from the word count. The old placeholder of ten hours
-        // made the notification's progress bar permanently read 0%.
-        duration: _chapterDuration,
-      ));
-    }
+    audioHandler?.mediaItem.add(MediaItem(
+      id: chapter.id,
+      title: chapter.title,
+      artist: bookTitle,
+      // An estimate from the word count. The old placeholder of ten hours
+      // made the notification's progress bar permanently read 0%.
+      duration: _chapterDuration,
+    ));
 
     audioHandler?.playbackState.add(PlaybackState(
       controls: [
@@ -817,6 +936,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// Stops whatever the engine is saying. Completion callbacks that arrive
   /// while this is in flight are for the utterance being cut off.
   Future<void> _flushEngine() async {
+    _stopStartWatch();
     _flushes++;
     _awaitingCompletion = false;
     try {
@@ -824,6 +944,21 @@ class PlayerNotifier extends Notifier<PlayerState> {
     } finally {
       _flushes--;
     }
+  }
+
+  void _stopStartWatch() {
+    _startWatch?.cancel();
+    _startWatch = null;
+  }
+
+  /// Stops at the sentence the engine failed on and says why. The place is
+  /// kept, so playing again after changing the voice tries it once more.
+  Future<void> _onSpeechFailed(Object? error) async {
+    if (_disposed || !state.isPlaying) return;
+    debugPrint('Speech failed: $error');
+    final stopped = pause();
+    state = state.copyWith(errorMessage: speechErrorMessage(error));
+    await stopped;
   }
 
   /// Narrates the current chunk from its first word.
@@ -882,6 +1017,14 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   Future<void> _speakSegment(int utterance) async {
+    try {
+      await _speakSegmentNow(utterance);
+    } catch (e) {
+      if (utterance == _utterance) await _onSpeechFailed(e);
+    }
+  }
+
+  Future<void> _speakSegmentNow(int utterance) async {
     final segment = _segments[_segmentIndex];
     final settings = ref.read(settingsProvider);
 
@@ -902,6 +1045,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (utterance != _utterance || _disposed || !state.isPlaying) return;
 
     _awaitingCompletion = true;
+    _stopStartWatch();
+    _startWatch = Timer(_startTimeout, () {
+      if (utterance != _utterance) return;
+      unawaited(_onSpeechFailed('No answer from the speech engine'));
+    });
     await _ttsService.speak(segment.text);
   }
 
@@ -909,6 +1057,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (_flushes > 0) return;
     if (!_awaitingCompletion) return;
     _awaitingCompletion = false;
+    _stopStartWatch();
     if (!state.isPlaying) return;
 
     if (_segmentIndex + 1 < _segments.length) {
@@ -936,6 +1085,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   Future<void> _onChapterFinished() async {
+    final utterance = _utterance;
     final chapter = state.currentChapter;
     final book = chapter == null ? null : _bookFor(chapter);
 
@@ -943,6 +1093,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // book reads as finished rather than stopping a sentence short.
     if (chapter != null) {
       await _savePosition(charOffset: chapter.textContent.length);
+      // Paused, or moved somewhere else, while the position was being saved.
+      if (_disposed || utterance != _utterance || !state.isPlaying) return;
     }
     _refreshLibraryProgress();
 
@@ -953,6 +1105,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
 
     if (state.stopAtChapterEnd) {
       state = state.copyWith(stopAtChapterEnd: false);
+      _atChapterEnd = true;
       await _stopPlayback();
       _recordEvent(PlaybackEventKind.sleepEnded);
       return;
@@ -969,6 +1122,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
         pauseBefore: Duration(milliseconds: pause),
       );
     } else {
+      _atChapterEnd = true;
       await _stopPlayback();
       _recordEvent(PlaybackEventKind.finished);
     }
@@ -1020,6 +1174,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// [savedAtMs] is when the position being opened was last saved. Passing it
   /// lets narration step back a little after a long absence, the same as it
   /// does when resuming from a pause.
+  ///
+  /// [keepSavedPosition] is for a book that is only being opened. Looking at
+  /// a book changes nothing worth saving, and saving anyway would stamp it
+  /// with the current time, losing how long the listener has been away, and
+  /// would mark a finished book as not started.
   Future<void> playChapter(
     Chapter chapter, {
     int startingChunkIndex = 0,
@@ -1027,23 +1186,29 @@ class PlayerNotifier extends Notifier<PlayerState> {
     bool forceRestart = false,
     bool autoPlay = true,
     int? savedAtMs,
+    bool keepSavedPosition = false,
     Duration pauseBefore = Duration.zero,
   }) async {
+    final opening = ++_openings;
+    final pauses = _pauses;
     await _initialSettings;
-    if (_disposed) return;
-    final wasPlaying = state.isPlaying;
+    if (_disposed || opening != _openings) return;
 
     if (!forceRestart &&
         state.currentChapter?.id == chapter.id &&
         startingCharOffset == null) {
-      if (!state.isPlaying && autoPlay) {
+      if (!state.isPlaying && autoPlay && pauses == _pauses) {
         await resume();
       }
       return;
     }
 
     await _applyVoiceForBookOf(chapter);
+    if (_disposed || opening != _openings) return;
     await _applySpeedForBookOf(chapter);
+    if (_disposed || opening != _openings) return;
+    if (pauses != _pauses) autoPlay = false;
+    final wasPlaying = state.isPlaying;
 
     final chunks = chunkWithOffsets(chapter.textContent);
 
@@ -1077,32 +1242,40 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // From here the chunks belong to the new chapter. Whatever the engine is
     // still saying belongs to the old one, and its completion must not be
     // read as "advance to the next chunk" of this one.
-    ++_utterance;
+    final utterance = ++_utterance;
     _awaitingCompletion = false;
+    _atChapterEnd = false;
+    // Seconds not yet written were spent on the chapter being left.
+    _stopTimer();
+    if (autoPlay) _pausedByInterruption = false;
+
+    // "Back to" cannot lead into another book.
+    final sameBook = state.currentChapter?.bookId == chapter.bookId;
+    if (!sameBook) _jumpBackTimer?.cancel();
 
     state = state.copyWith(
       currentChapter: chapter,
       isPlaying: autoPlay,
       currentChunks: chunks,
       currentChunkIndex: startingChunkIndex,
+      clearJumpBack: !sameBook,
+      clearError: true,
     );
     _clearSpokenWord();
-
+    _updateAudioServiceState(autoPlay);
     if (autoPlay) {
       _startTimer();
+      if (!wasPlaying) _recordEvent(PlaybackEventKind.play);
       await _setSessionActive(true);
-    } else {
-      _stopTimer();
+    } else if (wasPlaying) {
+      _savePace();
+      await _setSessionActive(false);
     }
-    _updateAudioServiceState(autoPlay);
-    if (autoPlay && !wasPlaying) _recordEvent(PlaybackEventKind.play);
+    if (_disposed || utterance != _utterance) return;
 
-    // Opening a saved position without playing it changes nothing worth
-    // saving, and saving anyway would stamp it with the current time: the
-    // record of how long the listener has been away, which the step back on
-    // resume is measured from, would be gone by the next launch.
-    if (autoPlay || savedAtMs == null) await _savePosition();
+    if (autoPlay || !keepSavedPosition) await _savePosition();
     _refreshLibraryProgress();
+    if (_disposed || utterance != _utterance) return;
 
     if (autoPlay) {
       // An empty chapter falls straight through to the next one.
@@ -1139,6 +1312,16 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// The choice is applied to the engine only, never written to user_stats:
   /// the saved preference stays the user's manual fallback.
   Future<void> _applyVoiceForBookOf(Chapter chapter) async {
+    final picked = _voiceByBook[chapter.bookId];
+    if (picked != null) {
+      if (picked['name'] == state.voiceName &&
+          picked['locale'] == state.voiceLocale) {
+        return;
+      }
+      if (await _useVoice(picked)) return;
+      _voiceByBook.remove(chapter.bookId);
+    }
+
     final code = _languageCodeFor(chapter);
 
     if (code == null) {
@@ -1163,16 +1346,18 @@ class PlayerNotifier extends Notifier<PlayerState> {
 
     final remembered = _voiceByLanguage[code];
     if (remembered != null) {
-      await _useVoice(remembered);
-      return;
+      if (await _useVoice(remembered)) return;
+      _voiceByLanguage.remove(code);
     }
 
+    final request = ++_voiceRequests;
     try {
       final match = pickVoiceForLanguage(
         await _ttsService.getVoices(),
         code,
         preferredLocale: preferredLocale,
       );
+      if (_disposed || request != _voiceRequests) return;
       // Nothing installed for this language: keep the current voice rather
       // than leaving the engine with nothing to speak with.
       if (match == null) return;
@@ -1194,12 +1379,35 @@ class PlayerNotifier extends Notifier<PlayerState> {
     await _ttsService.setSpeechRate(speed);
   }
 
-  Future<void> _useVoice(Map<String, String> voice) async {
-    await _ttsService.setVoice(voice);
+  /// Called once the message has been shown, so that the same thing going
+  /// wrong again is shown again.
+  void dismissError() {
+    if (state.errorMessage != null) state = state.copyWith(clearError: true);
+  }
+
+  /// False when the engine does not have [voice] and kept the one it had.
+  ///
+  /// The state changes before the engine confirms, so a book opened in the
+  /// meantime compares against the voice that is on its way.
+  Future<bool> _useVoice(Map<String, String> voice) async {
+    final request = ++_voiceRequests;
+    final previousName = state.voiceName;
+    final previousLocale = state.voiceLocale;
     state = state.copyWith(
       voiceName: voice['name'],
       voiceLocale: voice['locale'],
     );
+
+    var accepted = false;
+    try {
+      accepted = await _ttsService.setVoice(voice);
+    } finally {
+      // The engine can also throw, and has not switched then either.
+      if (!accepted && !_disposed && request == _voiceRequests) {
+        state = state.withVoice(previousName, previousLocale);
+      }
+    }
+    return accepted;
   }
 
   /// Sets the narration speed for the book being read, and makes it the
@@ -1209,9 +1417,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
     await _ttsService.setSpeechRate(speed);
 
     _defaultSpeed = speed;
-    final db = ref.read(databaseServiceProvider);
-    final stats = await db.getUserStats();
-    await db.updateUserStats(stats.copyWith(preferredSpeed: speed));
+    await ref
+        .read(databaseServiceProvider)
+        .modifyUserStats((stats) => stats.copyWith(preferredSpeed: speed));
 
     final chapter = state.currentChapter;
     if (chapter != null) {
@@ -1233,33 +1441,49 @@ class PlayerNotifier extends Notifier<PlayerState> {
     await _ttsService.setPitch(pitch);
     _enginePitch = pitch;
 
-    final db = ref.read(databaseServiceProvider);
-    final stats = await db.getUserStats();
-    await db.updateUserStats(stats.copyWith(preferredPitch: pitch));
+    await ref
+        .read(databaseServiceProvider)
+        .modifyUserStats((stats) => stats.copyWith(preferredPitch: pitch));
 
     if (state.isPlaying && state.currentChunks.isNotEmpty) {
       await _speakCurrentChunk();
     }
   }
 
-  Future<void> setVoice(Map<String, String> voice) async {
-    state = state.copyWith(voiceName: voice['name'], voiceLocale: voice['locale']);
-    await _ttsService.setVoice(voice);
+  /// Makes [voice] the narrator. False, with the reason in
+  /// [PlayerState.errorMessage], when the engine would not take it.
+  Future<bool> setVoice(Map<String, String> voice) async {
+    var accepted = false;
+    try {
+      accepted = await _useVoice(voice);
+    } catch (e) {
+      debugPrint('Voice not set: $e');
+    }
+    if (_disposed) return false;
+    if (!accepted) {
+      state = state.copyWith(
+        errorMessage: 'The speech engine no longer has that voice.',
+      );
+      return false;
+    }
 
+    final chapter = state.currentChapter;
+    if (chapter != null) _voiceByBook[chapter.bookId] = voice;
     _preferredVoice = voice;
     final code = primaryLanguageCode(voice['locale']);
     if (code != null) _voiceByLanguage[code] = voice;
 
-    final db = ref.read(databaseServiceProvider);
-    final stats = await db.getUserStats();
-    await db.updateUserStats(stats.copyWith(
-      preferredVoiceName: voice['name'],
-      preferredVoiceLocale: voice['locale'],
-    ));
+    await ref.read(databaseServiceProvider).modifyUserStats(
+          (stats) => stats.copyWith(
+            preferredVoiceName: voice['name'],
+            preferredVoiceLocale: voice['locale'],
+          ),
+        );
 
     if (state.isPlaying && state.currentChunks.isNotEmpty) {
       await _speakCurrentChunk();
     }
+    return true;
   }
 
   /// Says [text] once, outside the book, so a pronunciation can be checked
@@ -1269,6 +1493,15 @@ class PlayerNotifier extends Notifier<PlayerState> {
     await _initialSettings;
     if (state.isPlaying) await pause();
 
+    try {
+      await _speakPreview(text, language);
+    } catch (e) {
+      if (_disposed) return;
+      state = state.copyWith(errorMessage: speechErrorMessage(e));
+    }
+  }
+
+  Future<void> _speakPreview(String text, String? language) async {
     ++_utterance;
     await _flushEngine();
     if (language != null) await _useVoiceForLanguage(language, null);
@@ -1295,43 +1528,59 @@ class PlayerNotifier extends Notifier<PlayerState> {
     PlaybackEventKind reason = PlaybackEventKind.pause,
   }) async {
     final wasPlaying = state.isPlaying;
+    ++_pauses;
     ++_utterance;
-    await _flushEngine();
-    _stopTimer();
-    _savePace();
+    if (releaseFocus) _pausedByInterruption = false;
+
+    // Everything that can be done at once is, before waiting for the engine:
+    // whoever plays something in the meantime must not have it undone here.
+    Future<void>? saved;
+    if (wasPlaying) {
+      _stopTimer();
+      _savePace();
+      _pausedAt = DateTime.now();
+      _recordEvent(reason);
+      // Only a pause moves the saved position. Stopping what is already
+      // stopped would put a finished book back to its last sentence.
+      saved = _savePosition();
+    }
     state = state.copyWith(isPlaying: false);
-    if (wasPlaying) _pausedAt = DateTime.now();
     _clearSpokenWord();
     _updateAudioServiceState(false);
-    if (releaseFocus) {
-      _pausedByInterruption = false;
-      await _setSessionActive(false);
-    }
 
-    await _savePosition();
-    _refreshLibraryProgress();
-    if (wasPlaying) _recordEvent(reason);
+    await _flushEngine();
+    if (releaseFocus && !state.isPlaying) await _setSessionActive(false);
+    if (saved != null) {
+      await saved;
+      _refreshLibraryProgress();
+    }
   }
 
   Future<void> resume() async {
+    final opening = _openings;
+    final pauses = _pauses;
     await _initialSettings;
-    if (_disposed) return;
+    if (_disposed || opening != _openings || pauses != _pauses) return;
 
-    var chunks = state.currentChunks;
-    if (chunks.isEmpty) {
-      final chapter = state.currentChapter;
-      if (chapter == null) return;
-      chunks = chunkWithOffsets(chapter.textContent);
-      if (chunks.isEmpty) return;
-      state = state.copyWith(currentChunks: chunks, currentChunkIndex: 0);
+    final current = state.currentChapter;
+    if (current == null) return;
+    if (_atChapterEnd) {
+      await playChapter(_chapterAfter(current), forceRestart: true);
+      return;
     }
-
-    var index = state.currentChunkIndex.clamp(0, chunks.length - 1);
+    if (state.currentChunks.isEmpty) {
+      // Nothing to read here; this falls through to the next chapter.
+      await playChapter(current, forceRestart: true);
+      return;
+    }
 
     // A pronunciation preview may have left the engine on another language's
     // voice. This returns at once when the voice already matches the book.
-    final current = state.currentChapter;
-    if (current != null) await _applyVoiceForBookOf(current);
+    await _applyVoiceForBookOf(current);
+    if (_disposed || opening != _openings || pauses != _pauses) return;
+
+    final chunks = state.currentChunks;
+    var index = state.currentChunkIndex.clamp(0, chunks.length - 1);
 
     // After a break, start a little way back. The longer the break, the more
     // of the thread has been lost.
@@ -1346,12 +1595,70 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
 
     final wasPlaying = state.isPlaying;
-    state = state.copyWith(isPlaying: true, currentChunkIndex: index);
+    final utterance = ++_utterance;
+    _pausedByInterruption = false;
+    state = state.copyWith(
+      isPlaying: true,
+      currentChunkIndex: index,
+      clearError: true,
+    );
     _startTimer();
-    await _setSessionActive(true);
     _updateAudioServiceState(true);
     if (!wasPlaying) _recordEvent(PlaybackEventKind.play);
+    await _setSessionActive(true);
+    if (_disposed || utterance != _utterance) return;
     await _speakCurrentChunk();
+  }
+
+  /// Where to go on from the end of [chapter]: the next one, or the first
+  /// once the book is finished.
+  Chapter _chapterAfter(Chapter chapter) {
+    final chapters = _bookFor(chapter)?.chapters ?? const [];
+    if (chapters.isEmpty) return chapter;
+    final next = chapter.index + 1;
+    return next < chapters.length ? chapters[next] : chapters.first;
+  }
+
+  /// Leaves the loaded book at its very end, as if it had been listened to.
+  Future<void> finishBook() async {
+    final chapter = state.currentChapter;
+    final book = chapter == null ? null : _bookFor(chapter);
+    if (book == null) return;
+
+    await pause();
+    final last = book.chapters.last;
+    await playChapter(
+      last,
+      startingCharOffset: last.textContent.length,
+      forceRestart: true,
+      autoPlay: false,
+      keepSavedPosition: true,
+    );
+    if (_disposed || state.currentChapter?.id != last.id) return;
+    _atChapterEnd = true;
+    await _savePosition(charOffset: last.textContent.length);
+  }
+
+  /// Stops and lets go of [bookId], which is about to be deleted.
+  Future<void> closeBook(String bookId) async {
+    if (state.currentChapter?.bookId != bookId) return;
+    ++_openings;
+    await pause();
+    if (_disposed || state.currentChapter?.bookId != bookId) return;
+
+    _jumpBackTimer?.cancel();
+    _pausedAt = null;
+    _atChapterEnd = false;
+    state = PlayerState(
+      playbackSpeed: state.playbackSpeed,
+      playbackPitch: state.playbackPitch,
+      voiceName: state.voiceName,
+      voiceLocale: state.voiceLocale,
+      sleepTimerEndTime: state.sleepTimerEndTime,
+    );
+    // An idle player has no notification.
+    audioHandler?.mediaItem.add(null);
+    audioHandler?.playbackState.add(PlaybackState());
   }
 
   Future<void> fastForward() async {
@@ -1483,6 +1790,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // A position the listener chose is where they want to start. Stepping
     // back from it on resume would undo the choice.
     _pausedAt = null;
+    _atChapterEnd = false;
 
     state = state.copyWith(currentChunkIndex: index);
     _clearSpokenWord();

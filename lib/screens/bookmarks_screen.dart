@@ -13,6 +13,7 @@ import '../providers/settings_provider.dart';
 import '../providers/stats_provider.dart';
 import '../services/listening_estimate.dart';
 import '../services/reading_progress.dart';
+import '../services/text_chunker.dart';
 import '../services/time_labels.dart';
 import '../services/voice_matcher.dart';
 import '../theme/app_theme.dart';
@@ -75,6 +76,21 @@ class _BookmarksViewState extends ConsumerState<_BookmarksView> {
     }
     return null;
   }
+
+  /// Where a bookmark points. One saved before offsets were recorded only
+  /// knows which sentence it was on.
+  int _offsetOf(Bookmark bookmark) {
+    final offset = bookmark.charOffset;
+    if (offset != null) return offset;
+    return _legacyOffsets.putIfAbsent(bookmark.id, () {
+      final chapter = _chapter(bookmark.chapterId);
+      final chunks = chunkWithOffsets(chapter?.textContent ?? '');
+      if (chunks.isEmpty) return 0;
+      return chunks[bookmark.chunkIndex.clamp(0, chunks.length - 1)].start;
+    });
+  }
+
+  final Map<String, int> _legacyOffsets = {};
 
   /// Words a minute at the speed this book is played at. The player's own
   /// figure while it has the book, so the times here match its clock.
@@ -296,16 +312,19 @@ class _BookmarksViewState extends ConsumerState<_BookmarksView> {
     final now = DateTime.now();
 
     double fractionOf(Bookmark b) =>
-        fractionOfBook(book, b.chapterId, b.charOffset ?? 0);
+        fractionOfBook(book, b.chapterId, _offsetOf(b));
 
     final counts = <BookmarkKind, int>{};
     for (final b in all) {
       counts[b.kind] = (counts[b.kind] ?? 0) + 1;
     }
 
+    // The last bookmark of a kind takes its filter away with it.
+    final filter = counts.containsKey(_filter) ? _filter : null;
+
     final shown = [
       for (final b in all)
-        if ((_filter == null || b.kind == _filter) &&
+        if ((filter == null || b.kind == filter) &&
             _chapter(b.chapterId) != null)
           b,
     ];
@@ -349,7 +368,7 @@ class _BookmarksViewState extends ConsumerState<_BookmarksView> {
               _FilterChip(
                 label: 'All',
                 count: all.length,
-                selected: _filter == null,
+                selected: filter == null,
                 onSelected: () => setState(() => _filter = null),
               ),
               for (final kind in BookmarkKind.values)
@@ -358,7 +377,7 @@ class _BookmarksViewState extends ConsumerState<_BookmarksView> {
                     label: bookmarkKindLabel(kind),
                     count: counts[kind]!,
                     icon: _kindIcon(kind),
-                    selected: _filter == kind,
+                    selected: filter == kind,
                     onSelected: () => setState(() => _filter = kind),
                   ),
             ],
@@ -379,7 +398,7 @@ class _BookmarksViewState extends ConsumerState<_BookmarksView> {
 
     // "You are here" sits among the bookmarks at the listening position.
     final showHere =
-        hereChapter != null && _order == _Order.position && _filter == null;
+        hereChapter != null && _order == _Order.position && filter == null;
     var hereShown = false;
     String? lastChapter;
 
@@ -410,12 +429,12 @@ class _BookmarksViewState extends ConsumerState<_BookmarksView> {
           bookmark: b,
           title: b.note.isNotEmpty
               ? b.note
-              : _excerpt(chapter, b.charOffset ?? 0),
+              : _excerpt(chapter, _offsetOf(b)),
           subtitle:
-              '${_placeLabel(chapter, b.charOffset ?? 0, pace).split(' · ').last} · ${(fractionOf(b) * 100).floor()}%'
+              '${_placeLabel(chapter, _offsetOf(b), pace).split(' · ').last} · ${(fractionOf(b) * 100).floor()}%'
               '${_order == _Order.newest ? ' · ch. ${chapter.index + 1}' : ''}',
           date: shortRelativeDay(b.createdAt, now),
-          onTap: () => _jump(chapter, b.charOffset ?? 0),
+          onTap: () => _jump(chapter, _offsetOf(b)),
           onAction: (action) => _onBookmarkAction(action, b),
         ),
       );
@@ -561,9 +580,10 @@ class _BookmarksViewState extends ConsumerState<_BookmarksView> {
                 bookmark.bookId,
                 bookmark.chapterId,
                 bookmark.chunkIndex,
-                bookmark.charOffset ?? 0,
+                _offsetOf(bookmark),
                 bookmark.note,
                 kind: bookmark.kind,
+                createdAt: bookmark.createdAt,
               ),
             ),
           ),

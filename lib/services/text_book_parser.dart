@@ -104,7 +104,8 @@ class TextBookParser {
 }
 
 /// Marks a heading line. The digit after it is the heading level. A control
-/// character is used because it cannot occur in the text of a book.
+/// character is used because it cannot occur in the text of a book:
+/// [parseTextBook] strips any that are in the file.
 const String _marker = '\u0001';
 
 /// Words in a part when a file has no headings to split on: roughly a quarter
@@ -113,7 +114,9 @@ const int _wordsPerPart = 2500;
 
 ParsedTextBook parseTextBook(String raw, {required String fileName}) {
   final extension = p.extension(fileName).toLowerCase();
-  var text = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  var text = stripControlCharacters(
+    raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n'),
+  );
 
   String? title;
   String? author;
@@ -300,7 +303,14 @@ final RegExp _markdownFence = RegExp(r'^ {0,3}(?:```|~~~)');
 final RegExp _markdownRule = RegExp(r'^ {0,3}(?:[-*_]\s*){3,}$');
 final RegExp _markdownImage = RegExp(r'!\[[^\]]*\]\([^)]*\)');
 final RegExp _markdownLink = RegExp(r'\[([^\]]+)\]\([^)]*\)');
-final RegExp _markdownEmphasis = RegExp(r'(\*\*|__|\*|_|`|~~)(?=\S)(.+?)(?<=\S)\1');
+final RegExp _markdownEmphasis = RegExp(r'(\*\*|\*|`|~~)(?=\S)(.+?)(?<=\S)\1');
+
+/// Underscores only mark emphasis around whole words: "snake_case_name" is a
+/// name, not a "case" in italics.
+final RegExp _markdownUnderscores = RegExp(
+  r'(?<![\p{L}\p{N}_])(__|_)(?=\S)(.+?)(?<=\S)\1(?![\p{L}\p{N}_])',
+  unicode: true,
+);
 final RegExp _markdownQuote = RegExp(r'^ {0,3}>\s?');
 final RegExp _markdownBullet = RegExp(r'^\s*[-*+]\s+');
 
@@ -347,6 +357,7 @@ String _stripInlineMarkdown(String line) {
   // Twice, so that bold wrapped around italic loses both layers.
   for (var pass = 0; pass < 2; pass++) {
     text = text.replaceAllMapped(_markdownEmphasis, (m) => m.group(2)!);
+    text = text.replaceAllMapped(_markdownUnderscores, (m) => m.group(2)!);
   }
   return text;
 }

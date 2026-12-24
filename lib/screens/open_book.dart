@@ -19,6 +19,12 @@ Future<void> openBookInPlayer(
   Book book, {
   bool play = false,
 }) async {
+  if (book.chapters.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('This book has no text to read aloud.')),
+    );
+    return;
+  }
   final loading = loadBook(ref.read, book, play: play);
   // The route is pushed straight away; the player fills in once the book is
   // loaded, which keeps a tap feeling instant on a long book.
@@ -63,17 +69,15 @@ Future<void> markFinished(WidgetRef ref, Book book) async {
   final last = book.chapters.last;
 
   if (isLoadedInPlayer(ref.read, book)) {
-    final notifier = ref.read(playerProvider.notifier);
-    await notifier.pause();
-    await notifier.jumpTo(last, last.textContent.length);
+    await ref.read(playerProvider.notifier).finishBook();
+  } else {
+    await ref.read(databaseServiceProvider).savePlaybackState(
+          book.id,
+          last.id,
+          0,
+          last.textContent.length,
+        );
   }
-
-  await ref.read(databaseServiceProvider).savePlaybackState(
-        book.id,
-        last.id,
-        0,
-        last.textContent.length,
-      );
   ref.invalidate(libraryProgressProvider);
   ref.invalidate(recentPlaybackProvider);
 }

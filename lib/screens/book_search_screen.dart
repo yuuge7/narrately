@@ -12,7 +12,15 @@ import 'open_book.dart';
 class BookSearchScreen extends ConsumerStatefulWidget {
   final Book book;
 
-  const BookSearchScreen({super.key, required this.book});
+  /// True when opened from the player, which a result then returns to. From
+  /// anywhere else a result opens the player.
+  final bool fromPlayer;
+
+  const BookSearchScreen({
+    super.key,
+    required this.book,
+    this.fromPlayer = false,
+  });
 
   @override
   ConsumerState<BookSearchScreen> createState() => _BookSearchScreenState();
@@ -53,9 +61,11 @@ class _BookSearchScreenState extends ConsumerState<BookSearchScreen> {
     await ref.read(playerProvider.notifier).jumpTo(chapter, match.offset);
 
     if (!mounted) return;
-    Navigator.of(context).pushReplacement(
-      playerRoute(),
-    );
+    if (widget.fromPlayer) {
+      Navigator.of(context).pop();
+    } else {
+      unawaited(Navigator.of(context).pushReplacement(playerRoute()));
+    }
   }
 
   @override

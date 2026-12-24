@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/book.dart';
 import '../providers/shelf_provider.dart';
+import '../services/book_parse_exception.dart';
 
 /// Lets the user tick the shelves [book] belongs on, and make a new one.
 Future<void> showShelfSheet(BuildContext context, Book book) {
@@ -32,6 +33,27 @@ class _ShelfSheet extends ConsumerWidget {
   final Book book;
 
   const _ShelfSheet({required this.book});
+
+  Future<void> _save(
+    BuildContext context,
+    ShelfNotifier notifier,
+    Set<String> shelfIds,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await notifier.setBookShelves(book.id, shelfIds);
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Could not save the shelves: ${describeError(e)}'),
+        ),
+      );
+      // The message shows on the screen below.
+      if (context.mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
+        Navigator.of(context).pop();
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -76,13 +98,15 @@ class _ShelfSheet extends ConsumerWidget {
                       title: Text(shelf.name),
                       value: current.contains(shelf.id),
                       onChanged: (checked) {
-                        final next = {...current};
+                        final next = {
+                          ...ref.read(shelfProvider).shelvesOf(book.id),
+                        };
                         if (checked ?? false) {
                           next.add(shelf.id);
                         } else {
                           next.remove(shelf.id);
                         }
-                        notifier.setBookShelves(book.id, next);
+                        _save(context, notifier, next);
                       },
                     ),
                 ],
@@ -96,8 +120,10 @@ class _ShelfSheet extends ConsumerWidget {
                 if (name == null) return;
                 final shelf = await notifier.create(name);
                 if (shelf == null) return;
-                await notifier.setBookShelves(
-                  book.id,
+                if (!context.mounted) return;
+                await _save(
+                  context,
+                  notifier,
                   {...ref.read(shelfProvider).shelvesOf(book.id), shelf.id},
                 );
               },

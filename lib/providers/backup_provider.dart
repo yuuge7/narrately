@@ -1,6 +1,8 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../services/book_parse_exception.dart';
+import 'appearance_provider.dart';
+import 'bookmark_provider.dart';
 import 'database_provider.dart';
 import 'epub_providers.dart';
 import 'library_progress_provider.dart';
@@ -85,12 +87,22 @@ class BackupNotifier extends Notifier<BackupState> {
       ref.invalidate(recentPlaybackProvider);
       ref.invalidate(libraryProgressProvider);
       ref.invalidate(settingsProvider);
+      ref.invalidate(appearanceProvider);
+      ref.invalidate(bookmarksProvider);
+      ref.invalidate(playbackEventsProvider);
       ref.invalidate(pronunciationProvider);
       ref.invalidate(shelfProvider);
       ref.invalidate(bookListenTotalsProvider);
       ref.invalidate(languageListenTotalsProvider);
-      await ref.read(libraryProvider.notifier).reload();
+      final opened = await ref.read(libraryProvider.notifier).reload();
       await ref.read(statsProvider.notifier).reload();
+      if (!opened) {
+        state = BackupState(
+          message: ref.read(libraryProvider).errorMessage,
+          isError: true,
+        );
+        return;
+      }
 
       state = const BackupState(message: 'Backup restored.');
     } catch (e) {

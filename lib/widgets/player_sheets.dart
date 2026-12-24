@@ -496,7 +496,14 @@ class _VoiceSheetState extends ConsumerState<_VoiceSheet> {
               voice: voice,
               selected: voice['name'] == state.voiceName &&
                   voice['locale'] == state.voiceLocale,
-              onTap: () => notifier.setVoice(voice),
+              onTap: () async {
+                // The message about a failure shows on the screen below.
+                if (!await notifier.setVoice(voice) &&
+                    context.mounted &&
+                    (ModalRoute.of(context)?.isCurrent ?? false)) {
+                  Navigator.of(context).pop();
+                }
+              },
             ),
       ],
     );

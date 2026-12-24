@@ -115,7 +115,7 @@ List<Achievement> achievementsFor(AchievementInput input) {
     Achievement(
       id: 'languages_2',
       kind: AchievementKind.languages,
-      title: 'Poliglot',
+      title: 'Polyglot',
       description: 'Listen for half an hour in each of two languages',
       progress: languages >= 2 ? 1.0 : towards(secondLanguage, _bilingualSeconds),
     ),

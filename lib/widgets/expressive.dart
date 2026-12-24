@@ -153,15 +153,22 @@ class WavySeekBar extends StatefulWidget {
 
   /// Called when the finger lifts, with the position to seek to.
   final ValueChanged<double> onChangeEnd;
-  final String semanticValue;
+
+  /// Called instead of [onChangeEnd] when the touch turns out not to be meant
+  /// for the bar, as when the system's back gesture takes it over.
+  final VoidCallback? onChangeCancel;
+
+  /// What a screen reader says for a position on the bar, 0.0 to 1.0.
+  final String Function(double value) semanticValue;
 
   const WavySeekBar({
     super.key,
     required this.value,
     required this.playing,
     required this.onChangeEnd,
+    required this.semanticValue,
     this.onChanged,
-    this.semanticValue = '',
+    this.onChangeCancel,
   });
 
   @override
@@ -182,6 +189,7 @@ class _WavySeekBarState extends State<WavySeekBar>
   );
 
   double? _dragValue;
+  bool _dragging = false;
 
   @override
   void initState() {
@@ -239,25 +247,46 @@ class _WavySeekBarState extends State<WavySeekBar>
     });
   }
 
+  /// The touch is no longer a tap. That is how every drag begins as well, so
+  /// it only counts as cancelled if a drag has not taken over by the time the
+  /// gestures have settled who owns the touch.
+  Future<void> _tapCancelled() async {
+    await Future<void>.microtask(() {});
+    if (!mounted || _dragging || _dragValue == null) return;
+    setState(() => _dragValue = null);
+    widget.onChangeCancel?.call();
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final value = (_dragValue ?? widget.value).clamp(0.0, 1.0);
+    final further = (value + 0.05).clamp(0.0, 1.0);
+    final back = (value - 0.05).clamp(0.0, 1.0);
 
     return Semantics(
       slider: true,
       label: 'Position in chapter',
-      value: widget.semanticValue,
-      onIncrease: () => widget.onChangeEnd((value + 0.05).clamp(0.0, 1.0)),
-      onDecrease: () => widget.onChangeEnd((value - 0.05).clamp(0.0, 1.0)),
+      value: widget.semanticValue(value),
+      increasedValue: widget.semanticValue(further),
+      decreasedValue: widget.semanticValue(back),
+      onIncrease: () => widget.onChangeEnd(further),
+      onDecrease: () => widget.onChangeEnd(back),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth;
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onHorizontalDragStart: (d) => _update(d.localPosition.dx, width),
+            onHorizontalDragStart: (d) {
+              _dragging = true;
+              _update(d.localPosition.dx, width);
+            },
             onHorizontalDragUpdate: (d) => _update(d.localPosition.dx, width),
-            onHorizontalDragEnd: (_) => _finish(),
+            onHorizontalDragEnd: (_) {
+              _dragging = false;
+              _finish();
+            },
+            onTapCancel: _tapCancelled,
             onTapDown: (d) => _update(d.localPosition.dx, width),
             onTapUp: (_) => _finish(),
             child: SizedBox(

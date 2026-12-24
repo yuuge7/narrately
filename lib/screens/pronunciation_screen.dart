@@ -124,6 +124,7 @@ class _PronunciationDialogState extends ConsumerState<PronunciationDialog> {
   late final TextEditingController _replacement;
   String? _language;
   bool _caseSensitive = false;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -147,18 +148,25 @@ class _PronunciationDialogState extends ConsumerState<PronunciationDialog> {
   }
 
   bool get _canSave =>
+      !_saving &&
       _pattern.text.trim().isNotEmpty && _replacement.text.trim().isNotEmpty;
 
   Future<void> _save() async {
     if (!_canSave) return;
-    await ref.read(pronunciationProvider.notifier).save(
-          id: widget.entry?.id,
-          pattern: _pattern.text,
-          replacement: _replacement.text,
-          language: _language,
-          caseSensitive: _caseSensitive,
-        );
-    if (mounted) Navigator.of(context).pop();
+    // A second tap while this is being written would add the word twice.
+    setState(() => _saving = true);
+    try {
+      await ref.read(pronunciationProvider.notifier).save(
+            id: widget.entry?.id,
+            pattern: _pattern.text,
+            replacement: _replacement.text,
+            language: _language,
+            caseSensitive: _caseSensitive,
+          );
+      if (mounted) Navigator.of(context).pop();
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   @override

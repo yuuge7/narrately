@@ -46,6 +46,16 @@ const Map<int, int> _windows1250Only = {
 /// and never uses often.
 const Set<int> _romanianBytes = {0xE3, 0xBA, 0xFE, 0xC3, 0xAA, 0xDE};
 
+final RegExp _controlCharacters =
+    RegExp('[\u0000-\u0008\u000B\u000E-\u001F\u007F]');
+
+/// [text] without the control characters that have no place in a book. They
+/// come from damaged files and odd PDF fonts, are never meant to be read, and
+/// the text parser marks its headings with one. A form feed is a page break,
+/// so it becomes a line break.
+String stripControlCharacters(String text) =>
+    text.replaceAll('\u000C', '\n').replaceAll(_controlCharacters, '');
+
 String decodeText(Uint8List bytes) {
   if (bytes.length >= 3 &&
       bytes[0] == 0xEF &&

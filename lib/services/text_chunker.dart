@@ -254,7 +254,11 @@ void _addChunk(List<TextChunk> chunks, String source, int rawStart, int rawEnd) 
     // would be found when the piece itself has none; the guard turns that
     // into a hard cut at the limit.
     var cut = source.lastIndexOf(' ', limit);
-    if (cut <= start) cut = limit;
+    if (cut <= start) {
+      cut = limit;
+      // Not between the two halves of an emoji or a rare letter.
+      if ((source.codeUnitAt(cut) & 0xFC00) == 0xDC00) cut--;
+    }
 
     final piece = _trimmed(source, start, cut);
     if (piece != null) chunks.add(piece);

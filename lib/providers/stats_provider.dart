@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/user_stats.dart';
 import '../services/listening_summary.dart';
@@ -43,10 +45,41 @@ class StatsState {
       summarizeListening(secondsByDay, history, DateTime.now());
 }
 
+/// [stats] as they stand on the day of [now].
+///
+/// The streak survives only if the goal was met today or yesterday. Reading
+/// that from [goalByDay], the listening history, is what makes a missed day
+/// break the chain: `lastListenedDate` moves on every launch. Returns [stats]
+/// itself when there is nothing to change.
+UserStats startOfDay(
+  UserStats stats,
+  Map<String, bool> goalByDay,
+  DateTime now,
+) {
+  final today = dayKey(now);
+  // By calendar day: 24 hours back can land two dates away, or on the same
+  // one, when the clocks change.
+  final yesterday = dayKey(DateTime(now.year, now.month, now.day - 1));
+
+  var updated = stats;
+  final kept = (goalByDay[today] ?? false) || (goalByDay[yesterday] ?? false);
+  if (!kept && stats.currentStreak > 0) {
+    updated = updated.copyWith(currentStreak: 0);
+  }
+  if (stats.lastListenedDate != today) {
+    updated = updated.copyWith(
+      lastListenedDate: today,
+      secondsListenedToday: 0,
+      goalReachedToday: false,
+    );
+  }
+  return updated;
+}
+
 class StatsNotifier extends Notifier<StatsState> {
   @override
   StatsState build() {
-    _init();
+    _queued(_init);
     return const StatsState();
   }
 
@@ -55,14 +88,21 @@ class StatsNotifier extends Notifier<StatsState> {
 
   static String _dayKey(DateTime date) => dayKey(date);
 
+  /// Everything that reads or changes the stats takes its turn. Each one ends
+  /// by publishing what it read, and two at once would let the older reading
+  /// be published last.
+  Future<void> _lastWrite = Future.value();
+
+  Future<void> _queued(Future<void> Function() work) {
+    final write = _lastWrite.then((_) => work());
+    // The caller hears about a failure; the next in line must not.
+    _lastWrite = write.catchError((Object _) {});
+    return write;
+  }
+
   Future<void> _init() async {
     final db = ref.read(databaseServiceProvider);
     await db.init();
-    var stats = await db.getUserStats();
-
-    final now = DateTime.now();
-    final todayStr = _dayKey(now);
-    final yesterdayStr = _dayKey(now.subtract(const Duration(days: 1)));
 
     final historyData = await db.getListeningHistory(_historyDays);
     final Map<String, bool> historyMap = {};
@@ -74,33 +114,16 @@ class StatsNotifier extends Notifier<StatsState> {
     }
     final totalSeconds = await db.getTotalListenedSeconds();
 
-    final reachedToday = historyMap[todayStr] ?? false;
-    final reachedYesterday = historyMap[yesterdayStr] ?? false;
-
-    // The streak survives only if the goal was met today or yesterday. Reading
-    // this from listening_history instead of lastListenedDate is what makes a
-    // missed day actually break the chain: lastListenedDate is bumped on every
-    // launch, so a day with no listening used to look like an unbroken run.
-    var updated = stats;
-    if (!reachedToday && !reachedYesterday && stats.currentStreak > 0) {
-      updated = updated.copyWith(currentStreak: 0);
-    }
-
-    // New day: today's counters start over.
-    if (stats.lastListenedDate != todayStr) {
-      updated = updated.copyWith(
-        lastListenedDate: todayStr,
-        secondsListenedToday: 0,
-        goalReachedToday: false,
+    final now = DateTime.now();
+    var stats = await db.getUserStats();
+    if (!identical(startOfDay(stats, historyMap, now), stats)) {
+      stats = await db.modifyUserStats(
+        (current) => startOfDay(current, historyMap, now),
       );
     }
+    if (!ref.mounted) return;
 
-    if (!identical(updated, stats)) {
-      await db.updateUserStats(updated);
-      stats = updated;
-    }
-
-    historyMap[todayStr] = stats.goalReachedToday;
+    historyMap[_dayKey(now)] = stats.goalReachedToday;
 
     state = state.copyWith(
       stats: stats,
@@ -111,60 +134,62 @@ class StatsNotifier extends Notifier<StatsState> {
     );
   }
 
-  Future<void> addListenTime(int seconds) async {
-    if (state.stats == null) return;
+  /// Starts a new day if one has begun since the stats were last loaded.
+  ///
+  /// The app can stay alive in the background for days, and until something
+  /// was listened to it went on showing yesterday's minutes as today's.
+  Future<void> refreshDay() => _queued(_refreshDay);
+
+  Future<void> _refreshDay() async {
+    final stats = state.stats;
+    if (stats == null || stats.lastListenedDate == _dayKey(DateTime.now())) {
+      return;
+    }
+    await _init();
+  }
+
+  Future<void> addListenTime(int seconds) =>
+      _queued(() => _addListenTime(seconds));
+
+  Future<void> _addListenTime(int seconds) async {
+    if (!ref.mounted || state.stats == null) return;
+    await _refreshDay();
+    if (!ref.mounted) return;
 
     final db = ref.read(databaseServiceProvider);
     final todayStr = _dayKey(DateTime.now());
 
-    // Re-read instead of trusting the cached copy. This runs every few seconds
-    // while playing and rewrites the whole row, so using a copy loaded at
-    // startup wiped anything the player had saved since — the preferred voice
-    // disappeared a few seconds after being chosen.
-    var stats = await db.getUserStats();
-
-    if (stats.lastListenedDate != todayStr) {
-      await _init();
-      stats = await db.getUserStats();
-    }
-
-    final newSeconds = stats.secondsListenedToday + seconds;
-    int newStreak = stats.currentStreak;
-    int newLongest = stats.longestStreak;
-    bool goalReachedToday = stats.goalReachedToday;
-    
-    if (!stats.goalReachedToday && newSeconds >= stats.dailyGoalSeconds) {
-      goalReachedToday = true;
-      newStreak += 1;
-      if (newStreak > newLongest) {
-        newLongest = newStreak;
+    final updated = await db.modifyUserStats((stats) {
+      final total = stats.secondsListenedToday + seconds;
+      if (stats.goalReachedToday || total < stats.dailyGoalSeconds) {
+        return stats.copyWith(secondsListenedToday: total);
       }
-    }
-    
-    final updatedStats = stats.copyWith(
-      secondsListenedToday: newSeconds,
-      currentStreak: newStreak,
-      longestStreak: newLongest,
-      goalReachedToday: goalReachedToday,
+      final streak = stats.currentStreak + 1;
+      return stats.copyWith(
+        secondsListenedToday: total,
+        goalReachedToday: true,
+        currentStreak: streak,
+        longestStreak: max(streak, stats.longestStreak),
+      );
+    });
+    await db.saveListeningHistory(
+      todayStr,
+      updated.secondsListenedToday,
+      updated.goalReachedToday,
     );
-    
-    await db.updateUserStats(updatedStats);
-    await db.saveListeningHistory(todayStr, newSeconds, goalReachedToday);
-    
-    final newHistory = Map<String, bool>.from(state.history);
-    newHistory[todayStr] = goalReachedToday;
-    
-    final newSecondsByDay = Map<String, int>.from(state.secondsByDay);
-    newSecondsByDay[todayStr] = newSeconds;
+    if (!ref.mounted) return;
 
     state = state.copyWith(
-      stats: updatedStats,
-      history: newHistory,
-      secondsByDay: newSecondsByDay,
+      stats: updated,
+      history: {...state.history, todayStr: updated.goalReachedToday},
+      secondsByDay: {
+        ...state.secondsByDay,
+        todayStr: updated.secondsListenedToday,
+      },
       totalSeconds: state.totalSeconds + seconds,
     );
   }
-  
+
   Future<void> setDailyGoal(int seconds) async {
     await _update((stats) => stats.copyWith(dailyGoalSeconds: seconds));
   }
@@ -183,27 +208,26 @@ class StatsNotifier extends Notifier<StatsState> {
 
   /// Re-reads everything from the database. Used after a backup is restored,
   /// where the stats in memory belong to the database that was replaced.
-  Future<void> reload() async {
+  Future<void> reload() {
     state = const StatsState();
-    await _init();
+    return _queued(_init);
   }
 
   void updateStats(UserStats newStats) {
     state = state.copyWith(stats: newStats);
   }
 
-  /// Applies one change to `user_stats`, re-reading the row first.
-  ///
-  /// `user_stats` is a single row written by this notifier and by the player,
-  /// and [DatabaseService.updateUserStats] replaces the whole row. Writing a
-  /// cached copy therefore silently reverted whatever the other one had saved
-  /// since this notifier last loaded — changing the font size wiped the
+  /// Applies one change to the stored `user_stats`, never to the copy held
+  /// here: the player writes to the same row, and saving a stale copy put
+  /// back whatever it had changed since — a new font size used to wipe the
   /// preferred voice.
-  Future<void> _update(UserStats Function(UserStats current) change) async {
-    final db = ref.read(databaseServiceProvider);
-    final updated = change(await db.getUserStats());
-    await db.updateUserStats(updated);
-    state = state.copyWith(stats: updated);
+  Future<void> _update(UserStats Function(UserStats current) change) {
+    return _queued(() async {
+      final updated =
+          await ref.read(databaseServiceProvider).modifyUserStats(change);
+      if (!ref.mounted) return;
+      state = state.copyWith(stats: updated);
+    });
   }
 }
 

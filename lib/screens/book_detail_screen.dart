@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/book.dart';
+import '../models/chapter.dart';
 import '../widgets/chapter_list_item.dart';
 import '../providers/player_provider.dart';
 import '../providers/database_provider.dart';
@@ -15,6 +16,7 @@ import '../providers/stats_provider.dart';
 import '../services/listening_estimate.dart';
 import '../services/reading_progress.dart';
 import '../services/voice_matcher.dart';
+import '../widgets/book_actions_sheet.dart';
 import '../widgets/book_theme.dart';
 import '../widgets/shelf_sheet.dart';
 import 'book_search_screen.dart';
@@ -163,38 +165,7 @@ class _BookDetailView extends ConsumerWidget {
                 return ChapterListItem(
                   chapter: chapter,
                   wordsPerMinute: pace,
-                  onTap: () async {
-                    final db = ref.read(databaseServiceProvider);
-                    final playbackState = await db.getPlaybackState(book.id);
-                    
-                    int startChunkIndex = 0;
-                    int? startCharOffset;
-                    int? savedAtMs;
-                    if (playbackState != null && playbackState['last_chapter_id'] == chapter.id) {
-                      startChunkIndex = playbackState['last_position_words'] as int? ?? 0;
-                      startCharOffset = playbackState['last_position_chars'] as int?;
-                      savedAtMs = playbackState['updated_at'] as int?;
-                    }
-
-                    // Check if it's already the current chapter to avoid forcing a restart if we just want to open the screen
-                    final currentPlayerChapter = ref.read(playerProvider).currentChapter;
-                    final isSameChapter = currentPlayerChapter?.id == chapter.id;
-
-                    await ref.read(playerProvider.notifier).playChapter(
-                      chapter,
-                      startingChunkIndex: startChunkIndex,
-                      startingCharOffset: startCharOffset,
-                      forceRestart: !isSameChapter, // Only force restart if it's a different chapter
-                      autoPlay: false,
-                      savedAtMs: savedAtMs,
-                    );
-                    
-                    if (context.mounted) {
-                      Navigator.of(context).push(
-                        playerRoute(),
-                      );
-                    }
-                  },
+                  onTap: () => _openChapter(context, ref, chapter),
                 );
               },
               childCount: book.chapters.length,
@@ -284,7 +255,8 @@ class _BookDetailView extends ConsumerWidget {
   }
 
   String _infoLine(Book book, BookProgress progress) {
-    final chapters = '${book.chapterCount} chapters';
+    final chapters =
+        book.chapterCount == 1 ? '1 chapter' : '${book.chapterCount} chapters';
     if (progress.finished) return '$chapters · finished';
     if (progress.started) {
       return '$chapters · ${(progress.fraction * 100).round()}% read';
@@ -401,32 +373,51 @@ class _BookDetailView extends ConsumerWidget {
     );
   }
 
-  Future<void> _deleteBook(BuildContext context, WidgetRef ref, Book book) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete Book'),
-        content: const Text('Are you sure you want to delete this book? This cannot be undone.'),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            style: FilledButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error),
-            child: Text('Delete', style: TextStyle(color: Theme.of(context).colorScheme.onError)),
-          ),
-        ],
-      ),
-    );
+  /// Opens [chapter] in the player without starting it, at the saved place
+  /// when that is in this chapter. The chapter already loaded is left as it
+  /// is, playing or not.
+  Future<void> _openChapter(
+    BuildContext context,
+    WidgetRef ref,
+    Chapter chapter,
+  ) async {
+    if (ref.read(playerProvider).currentChapter?.id != chapter.id) {
+      final saved =
+          await ref.read(databaseServiceProvider).getPlaybackState(book.id);
+      final here = saved?['last_chapter_id'] == chapter.id ? saved : null;
+      final offset = here?['last_position_chars'] as int?;
+      final savedAtMs = here?['updated_at'] as int?;
+      // A chapter heard to the end opens from its start. Positions saved by
+      // early versions have no offset, only the number of the sentence.
+      final resumes = here != null &&
+          (offset == null || offset < chapter.textContent.length);
 
-    if (confirm == true) {
-      ref.read(libraryProvider.notifier).deleteBook(book.id);
-      if (context.mounted) {
-        Navigator.of(context).pop();
-      }
+      await ref.read(playerProvider.notifier).playChapter(
+            chapter,
+            startingChunkIndex:
+                resumes ? (here['last_position_words'] as int?) ?? 0 : 0,
+            startingCharOffset: resumes ? offset : 0,
+            forceRestart: true,
+            autoPlay: false,
+            savedAtMs: resumes ? savedAtMs : null,
+            keepSavedPosition: resumes,
+          );
     }
+    if (context.mounted) await Navigator.of(context).push(playerRoute());
+  }
+
+  Future<void> _deleteBook(BuildContext context, WidgetRef ref, Book book) async {
+    final deleted = await confirmDeleteBook(context, ref, book);
+    if (deleted == null || !context.mounted) return;
+    if (!deleted) {
+      final reason = ref.read(libraryProvider).errorMessage;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(reason ?? 'The book could not be deleted.')),
+      );
+      return;
+    }
+    // Back to the library: this screen can sit on top of the player, which
+    // has nothing left to show either.
+    Navigator.of(context).popUntil((route) => route.isFirst);
   }
 }

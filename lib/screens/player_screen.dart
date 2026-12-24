@@ -95,7 +95,11 @@ class _PlayerViewState extends ConsumerState<_PlayerView> {
       case _PlayerMenu.search:
         Navigator.of(
           context,
-        ).push(MaterialPageRoute(builder: (_) => BookSearchScreen(book: book)));
+        ).push(
+          MaterialPageRoute(
+            builder: (_) => BookSearchScreen(book: book, fromPlayer: true),
+          ),
+        );
       case _PlayerMenu.bookmarks:
         Navigator.of(context).push(
           MaterialPageRoute(
@@ -542,12 +546,14 @@ class _ChapterSeekState extends ConsumerState<_ChapterSeek> {
         WavySeekBar(
           value: fraction,
           playing: state.isPlaying && _scrub == null,
-          semanticValue: '${formatClock(elapsed)} of ${formatClock(total)}',
+          semanticValue: (value) =>
+              '${formatClock(total * value)} of ${formatClock(total)}',
           onChanged: (value) => setState(() => _scrub = value),
           onChangeEnd: (value) {
             setState(() => _scrub = null);
             notifier.seekToFraction(value);
           },
+          onChangeCancel: () => setState(() => _scrub = null),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),

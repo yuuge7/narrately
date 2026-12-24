@@ -24,7 +24,10 @@ class MockDatabaseService implements DatabaseService {
   }
   
   @override
-  Future<void> updateUserStats(UserStats stats) async {}
+  Future<UserStats> modifyUserStats(
+    UserStats Function(UserStats current) change,
+  ) async =>
+      change(await getUserStats());
   
   @override
   Future<void> insertBook(Book book) async {}
@@ -73,6 +76,7 @@ class MockDatabaseService implements DatabaseService {
     int charOffset,
     String note, {
     String kind = 'bookmark',
+    DateTime? createdAt,
   }) async {}
 
   @override

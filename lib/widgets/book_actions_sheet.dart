@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/book.dart';
 import '../providers/epub_providers.dart';
+import '../providers/player_provider.dart';
 import '../screens/book_detail_screen.dart';
 import '../screens/bookmarks_screen.dart';
 import '../screens/edit_book_screen.dart';
@@ -54,8 +55,9 @@ Future<void> showBookActions(
 }
 
 /// Asks before deleting, since a book's positions and bookmarks go with it.
-/// Returns true when the book was deleted.
-Future<bool> confirmDeleteBook(
+/// Returns whether it was deleted, or null when the listener changed their
+/// mind. The reason for a failure is in [LibraryState.errorMessage].
+Future<bool?> confirmDeleteBook(
   BuildContext context,
   WidgetRef ref,
   Book book,
@@ -85,9 +87,10 @@ Future<bool> confirmDeleteBook(
       ],
     ),
   );
-  if (confirmed != true) return false;
-  await ref.read(libraryProvider.notifier).deleteBook(book.id);
-  return true;
+  if (confirmed != true) return null;
+  // The player lets go first: it would read on from a book that is gone.
+  await ref.read(playerProvider.notifier).closeBook(book.id);
+  return ref.read(libraryProvider.notifier).deleteBook(book.id);
 }
 
 class _BookActionsSheet extends StatelessWidget {

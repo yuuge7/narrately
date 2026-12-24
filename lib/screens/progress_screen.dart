@@ -7,7 +7,6 @@ import '../models/user_stats.dart';
 import '../providers/epub_providers.dart';
 import '../providers/library_progress_provider.dart';
 import '../providers/listening_totals_provider.dart';
-import '../providers/player_provider.dart';
 import '../providers/recent_playback_provider.dart';
 import '../providers/stats_provider.dart';
 import '../services/achievements.dart';
@@ -113,9 +112,6 @@ class _ContinueListeningCard extends ConsumerWidget {
 
         final bookId = row['book_id'] as String?;
         final chapterId = row['last_chapter_id'] as String?;
-        final chunkIndex = (row['last_position_words'] as int?) ?? 0;
-        final charOffset = row['last_position_chars'] as int?;
-        final savedAtMs = row['updated_at'] as int?;
         if (bookId == null || chapterId == null) return const SizedBox.shrink();
 
         Book? book;
@@ -153,19 +149,9 @@ class _ContinueListeningCard extends ConsumerWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
-            onTap: () {
-              ref.read(playerProvider.notifier).playChapter(
-                    chapter!,
-                    startingChunkIndex: chunkIndex,
-                    startingCharOffset: charOffset,
-                    forceRestart: true,
-                    autoPlay: false,
-                    savedAtMs: savedAtMs,
-                  );
-              Navigator.of(context).push(
-                playerRoute(),
-              );
-            },
+            // The player may already have this book, and be further on than
+            // what was last saved, or even reading it.
+            onTap: () => openBookInPlayer(context, ref, book!),
           ),
         );
       },
@@ -590,8 +576,9 @@ class _HistoryCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final today = DateTime.now();
     final days = List.generate(30, (i) {
-      final date = DateTime(today.year, today.month, today.day)
-          .subtract(Duration(days: 29 - i));
+      // By calendar day: 24 hours back from midnight is not midnight when
+      // the clocks change, which showed one day twice and skipped another.
+      final date = DateTime(today.year, today.month, today.day - (29 - i));
       final key = date.toIso8601String().split('T').first;
       return (date: date, reached: history[key] ?? false);
     });

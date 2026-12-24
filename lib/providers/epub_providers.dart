@@ -85,18 +85,31 @@ class LibraryNotifier extends Notifier<LibraryState> {
     return const LibraryState();
   }
 
-  Future<void> _init() async {
-    final db = ref.read(databaseServiceProvider);
-    await db.init();
-    final books = await db.getAllBooks();
-    state = state.copyWith(books: books, isLoading: false);
+  /// False, with the reason in [LibraryState.errorMessage], when the books
+  /// could not be read.
+  Future<bool> _init() async {
+    try {
+      final db = ref.read(databaseServiceProvider);
+      await db.init();
+      final books = await db.getAllBooks();
+      if (!ref.mounted) return false;
+      state = state.copyWith(books: books, isLoading: false);
+      return true;
+    } catch (e) {
+      if (!ref.mounted) return false;
+      state = state.copyWith(
+        isLoading: false,
+        errorMessage: 'Your library could not be opened: ${describeError(e)}',
+      );
+      return false;
+    }
   }
 
   /// Reloads everything from the database. Used after a backup is restored,
   /// where the books on disk have nothing to do with the ones in memory.
-  Future<void> reload() async {
+  Future<bool> reload() {
     state = const LibraryState();
-    await _init();
+    return _init();
   }
 
   /// Lets the user pick books without importing them yet, so they can be
@@ -410,7 +423,9 @@ class LibraryNotifier extends Notifier<LibraryState> {
     }
   }
 
-  Future<void> deleteBook(String bookId) async {
+  /// Returns false, with the reason in [LibraryState.errorMessage], when the
+  /// book could not be deleted.
+  Future<bool> deleteBook(String bookId) async {
     try {
       final db = ref.read(databaseServiceProvider);
       await db.deleteBook(bookId);
@@ -419,8 +434,10 @@ class LibraryNotifier extends Notifier<LibraryState> {
       currentBooks.removeWhere((b) => b.id == bookId);
       state = state.copyWith(books: currentBooks);
       ref.read(shelfProvider.notifier).forgetBook(bookId);
+      return true;
     } catch (e) {
       state = state.copyWith(errorMessage: 'Failed to delete book: ${describeError(e)}');
+      return false;
     }
   }
 

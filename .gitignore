@@ -65,6 +65,7 @@ key.properties
 # Debug dumps
 window_dump.xml
 screen.png
+/scratch/
 
 # AI assistant files
 .claude/
